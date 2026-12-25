@@ -1,0 +1,30 @@
+# TRUST NOBODY — local / single-host deployment.
+#   docker compose up --build
+# Then open http://localhost:8787
+services:
+  game:
+    build: .
+    image: trust-nobody:latest
+    ports:
+      - "8787:8787"
+    environment:
+      NODE_ENV: production
+      GAME_HOST: 0.0.0.0
+      GAME_PORT: 8787
+      PUBLIC_URL: ${PUBLIC_URL:-http://localhost:8787}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-*}
+      DATABASE_PATH: /data/trust-nobody.db
+      # Optional: set DATABASE_URL (Supabase) to store data in PostgreSQL instead of the SQLite volume.
+      DATABASE_URL: ${DATABASE_URL:-}
+      DATABASE_SSL: ${DATABASE_SSL:-auto}
+      ANALYTICS_ENABLED: ${ANALYTICS_ENABLED:-true}
+      QUICK_FILL_WAIT_MS: ${QUICK_FILL_WAIT_MS:-6000}
+      DISCONNECT_GRACE_MS: ${DISCONNECT_GRACE_MS:-15000}
+      ROOM_TTL_MS: ${ROOM_TTL_MS:-600000}
+      ROOM_MAX: ${ROOM_MAX:-400}
+    volumes:
+      - tn-data:/data
+    restart: unless-stopped
+
+volumes:
+  tn-data:

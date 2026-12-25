@@ -1,0 +1,14 @@
+node_modules
+dist
+data
+.git
+.github
+.freebuff
+.cloud-attachments
+test-results
+playwright-report
+coverage
+tests
+docs
+*.log
+.env

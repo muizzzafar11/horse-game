@@ -1,0 +1,111 @@
+.chat { display: flex; flex-direction: column; min-height: 0; flex: 1; width: 100%; }
+
+.chat-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  padding: 7px 9px; border-bottom: 1px solid rgba(255, 255, 255, 0.06); flex: none; min-width: 0;
+}
+.chat-tabs {
+  display: flex; gap: 3px; flex: 1; min-width: 0; flex-wrap: nowrap;
+  overflow-x: auto; scrollbar-width: none; -webkit-overflow-scrolling: touch;
+}
+.chat-tabs::-webkit-scrollbar { display: none; }
+.chat-tab {
+  position: relative; display: inline-flex; align-items: center; gap: 4px; flex: none; white-space: nowrap;
+  font-size: 11px; font-weight: 800; letter-spacing: 0.03em; color: var(--muted);
+  background: transparent; border: 1px solid transparent; padding: 6px 7px; border-radius: 9px; cursor: pointer;
+}
+.chat-tab svg { flex: none; }
+.chat-tab span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 104px; }
+.chat-tab:hover { color: var(--text); }
+.chat-tab-on { color: var(--gold-bright); background: rgba(245, 196, 81, 0.1); border-color: rgba(245, 196, 81, 0.3); }
+.chat-badge { background: var(--red); color: #fff; border-radius: 99px; font-size: 9px; padding: 1px 5px; margin-left: 1px; line-height: 1.3; }
+.chat-close { width: 32px; height: 32px; }
+
+.chat-note {
+  display: flex; gap: 6px; align-items: flex-start; font-size: 10.8px; color: #A8B3C6; line-height: 1.35;
+  padding: 6px 11px; background: rgba(98, 155, 255, 0.07); border-bottom: 1px solid rgba(255, 255, 255, 0.04); flex: none;
+}
+.chat-note > svg { flex: none; margin-top: 1px; }
+.chat-note > span { min-width: 0; overflow-wrap: anywhere; }
+.chat-note strong { color: #DCE6FA; }
+.chat-note-mute { background: rgba(255, 64, 87, 0.07); justify-content: space-between; }
+
+.chat-list {
+  flex: 1; min-height: 0; overflow-y: auto; padding: 9px 11px;
+  display: flex; flex-direction: column; gap: 8px; overscroll-behavior: contain;
+}
+.chat-empty { color: #66718A; font-size: 12px; text-align: center; padding: 20px 10px; line-height: 1.5; }
+.msg { display: flex; gap: 7px; align-items: flex-start; max-width: 100%; animation: msgIn 0.22s ease both; }
+@keyframes msgIn { from { opacity: 0; transform: translateY(4px); } }
+.msg-av {
+  width: 26px; height: 30px; flex: none; border-radius: 8px; overflow: hidden;
+  background: rgba(255, 255, 255, 0.06); display: grid; place-items: center;
+}
+.msg-av .ch { width: 25px; filter: none; }
+.msg-main { min-width: 0; flex: 1; }
+.msg-meta { display: flex; align-items: center; gap: 5px; }
+.msg-name {
+  background: none; border: 0; padding: 0; cursor: pointer; font-family: inherit;
+  font-size: 11.5px; font-weight: 800; color: var(--gold-bright);
+  display: inline-flex; align-items: center; gap: 4px;
+}
+.msg-name:hover { text-decoration: underline; }
+.msg-you { font-size: 9.5px; color: #7F8BA0; }
+.msg-text { font-size: 13px; line-height: 1.42; color: #E8ECF3; overflow-wrap: anywhere; white-space: pre-wrap; }
+.msg-mine .msg-text { color: #FFF3D8; }
+.msg-system .msg-text { color: var(--gold); font-size: 11.5px; font-weight: 600; }
+.msg-actions { display: flex; gap: 6px; margin-top: 5px; }
+.mini-btn {
+  display: inline-flex; gap: 4px; align-items: center; font-size: 10.5px; font-weight: 700;
+  background: rgba(255, 255, 255, 0.06); border: 1px solid rgba(255, 255, 255, 0.1); color: #CFD6E2;
+  border-radius: 7px; padding: 4px 7px; cursor: pointer;
+}
+.mini-btn:hover { border-color: rgba(245, 196, 81, 0.5); color: var(--gold-bright); }
+.mini-danger:hover { border-color: rgba(255, 64, 87, 0.6); color: #FF9AA6; }
+
+.chat-typing { font-size: 11px; color: #7E8BA1; display: flex; gap: 6px; align-items: center; padding-top: 2px; }
+.typing-dots { display: inline-flex; gap: 2px; }
+.typing-dots i { width: 3px; height: 3px; border-radius: 50%; background: #9CA6B8; animation: typingBounce 1.1s infinite; }
+.typing-dots i:nth-child(2) { animation-delay: 0.15s; }
+.typing-dots i:nth-child(3) { animation-delay: 0.3s; }
+@keyframes typingBounce { 0%, 60%, 100% { transform: translateY(0); opacity: 0.5; } 30% { transform: translateY(-3px); opacity: 1; } }
+
+.chat-quick {
+  display: flex; gap: 4px; flex-wrap: wrap; padding: 6px 8px; flex: none;
+  border-top: 1px solid rgba(255, 255, 255, 0.06); max-height: 88px; overflow-y: auto; scrollbar-width: none;
+}
+.chat-quick::-webkit-scrollbar { display: none; }
+.quick-chip {
+  flex: none; font-size: 10px; font-weight: 600; color: #D5DCE8; cursor: pointer; white-space: nowrap; line-height: 1.2;
+  background: rgba(25, 31, 43, 0.9); border: 1px solid rgba(255, 255, 255, 0.1); border-radius: 99px; padding: 4px 8px;
+}
+.quick-chip:hover { border-color: rgba(245, 196, 81, 0.5); color: var(--gold-bright); }
+.quick-chip:active { transform: scale(0.96); }
+
+.chat-form {
+  display: flex; gap: 6px; padding: 8px 9px calc(9px + env(safe-area-inset-bottom)); flex: none;
+  border-top: 1px solid rgba(255, 255, 255, 0.06); background: rgba(8, 10, 15, 0.5);
+}
+.chat-input {
+  flex: 1; min-width: 0; background: #0A0E15; border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 11px; padding: 9px 11px; color: var(--text); font-size: 16px; outline: none;
+}
+.chat-input:focus { border-color: var(--gold); box-shadow: 0 0 0 3px rgba(245, 196, 81, 0.14); }
+.chat-input::placeholder { color: #5F6B80; font-size: 13px; }
+.chat-send {
+  width: 42px; height: 40px; flex: none; border-radius: 11px; cursor: pointer; color: #1A1205;
+  border: 1px solid #FFE49A; background: linear-gradient(180deg, #FFE49A, #D29A33);
+  display: grid; place-items: center;
+}
+.chat-send:disabled { opacity: 0.4; cursor: not-allowed; filter: saturate(0.6); }
+
+.report-done { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 16px 8px; color: var(--green); text-align: center; font-size: 13px; }
+.report-done p { margin: 0; color: #D6DEEA; }
+.report-form { display: flex; flex-direction: column; gap: 10px; }
+
+@media (max-width: 1000px) {
+  .chat-tab span { max-width: 118px; }
+  .chat-tab { font-size: 11.5px; padding: 7px 8px; }
+  .chat-quick { max-height: 66px; }
+  .quick-chip { font-size: 11px; padding: 5px 9px; }
+}

@@ -1,0 +1,10 @@
+@import './styles/base.css';
+@import './styles/home.css';
+@import './styles/lobby.css';
+@import './styles/chat.css';
+@import './styles/game.css';
+@import './styles/stage.css';
+@import './styles/reveal.css';
+@import './styles/finale.css';
+@import './styles/results.css';
+@import './styles/modals.css';
