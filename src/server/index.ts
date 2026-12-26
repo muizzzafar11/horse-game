@@ -1,5 +1,6 @@
 import Fastify from 'fastify';
 import fastifyStatic from '@fastify/static';
+import crypto from 'node:crypto';
 import { Server as IOServer } from 'socket.io';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -88,6 +89,46 @@ export async function buildServer(overrides: Partial<ServerConfig> = {}): Promis
   };
 
   fastify.get('/api/health', async () => ({ ok: true, now: Date.now(), uptimeSec: Math.round(process.uptime()) }));
+
+  // Internal deployment control. These endpoints are only for the deployment
+  // scripts on the same host. They require DEPLOY_TOKEN, reject requests that
+  // carry proxy headers (so public traffic through Caddy is always refused),
+  // and only answer on loopback sockets. Caddy also blocks /api/internal/*.
+  const internalAuthorized = (req: { headers: Record<string, unknown>; socket: { remoteAddress?: string } }): boolean => {
+    if (!config.deployToken) return false;
+    const h = req.headers;
+    if (h['x-forwarded-for'] || h['x-forwarded-host'] || h['forwarded'] || h['x-real-ip']) return false;
+    const remote = req.socket.remoteAddress || '';
+    const isLoopback = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+    if (!isLoopback) return false;
+    const supplied = typeof h['x-deploy-token'] === 'string' ? h['x-deploy-token'] : '';
+    const a = Buffer.from(supplied);
+    const b = Buffer.from(config.deployToken);
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  };
+  const internalDenied = (reply: any) => {
+    if (!config.deployToken) { reply.code(404); return { ok: false, error: 'not_found' }; }
+    reply.code(403);
+    return { ok: false, error: 'forbidden' };
+  };
+
+  fastify.post('/api/internal/drain', async (req, reply) => {
+    if (!internalAuthorized(req)) return internalDenied(reply);
+    reply.header('cache-control', 'no-store');
+    return { ok: true, ...rooms.beginDrain() };
+  });
+
+  fastify.post('/api/internal/drain/cancel', async (req, reply) => {
+    if (!internalAuthorized(req)) return internalDenied(reply);
+    reply.header('cache-control', 'no-store');
+    return { ok: true, ...rooms.cancelDrain() };
+  });
+
+  fastify.get('/api/internal/status', async (req, reply) => {
+    if (!internalAuthorized(req)) return internalDenied(reply);
+    reply.header('cache-control', 'no-store');
+    return { ok: true, ...rooms.drainStatus() };
+  });
 
   fastify.get('/api/stats', async () => ({ ...(await rooms.onlineStats()), now: Date.now() }));
 
@@ -205,6 +246,11 @@ export async function buildServer(overrides: Partial<ServerConfig> = {}): Promis
       rooms.stop();
       if (keepAlive) clearInterval(keepAlive);
       keepAlive = null;
+      try {
+        io.emit('toast', { text: 'Server is restarting. Reconnect in a moment.', kind: 'info' });
+      } catch { /* clients may already be gone */ }
+      // io.close stops new Socket.IO connections and closes the HTTP server;
+      // fastify.close and the PostgreSQL pool close cleanly after it.
       await new Promise<void>((resolve) => io.close(() => resolve()));
       try { await fastify.close(); } catch (_) { /* ignore */ }
       await store.close();

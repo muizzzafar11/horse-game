@@ -5,9 +5,12 @@ on:
     branches: [main, master, trust-nobody]
   pull_request:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   test:
@@ -18,7 +21,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
 
       - name: Install dependencies
@@ -27,13 +30,13 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
-      - name: Build client
+      - name: Production build
         run: npm run build
 
       - name: Unit tests + 10,000-match simulation
         run: npm run test:unit
 
-      - name: Integration tests (multiplayer, persistence, reconnection)
+      - name: Integration tests (multiplayer, persistence, draining, reconnection)
         run: npm run test:integration
 
       - name: Install Playwright Chromium
@@ -53,6 +56,72 @@ jobs:
             test-results/
             playwright-report/
           retention-days: 7
+
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install lockfile dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Production dependency audit (high/critical gate)
+        run: npm audit --omit=dev --audit-level=moderate
+
+      - name: Development dependency audit
+        run: npm audit --audit-level=moderate
+
+  deploy-scripts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install ShellCheck
+        run: |
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y shellcheck
+          fi
+          shellcheck --version
+
+      - name: Bash syntax check
+        run: |
+          bash -n deploy/oracle/common-ol9.sh
+          bash -n deploy/oracle/setup-ol9.sh
+          bash -n deploy/oracle/release-ol9.sh
+          bash -n deploy/oracle/update-ol9.sh
+          bash -n deploy/oracle/rollback-ol9.sh
+          bash -n deploy/oracle/status-ol9.sh
+          bash -n deploy/oracle/auto-deploy-ol9.sh
+          bash -n deploy/oracle/setup.sh
+          bash -n tests/deploy/release-harness.sh
+
+      - name: ShellCheck deployment scripts
+        run: |
+          shellcheck -x \
+            deploy/oracle/common-ol9.sh \
+            deploy/oracle/setup-ol9.sh \
+            deploy/oracle/release-ol9.sh \
+            deploy/oracle/update-ol9.sh \
+            deploy/oracle/rollback-ol9.sh \
+            deploy/oracle/status-ol9.sh \
+            deploy/oracle/auto-deploy-ol9.sh \
+            deploy/oracle/setup.sh \
+            tests/deploy/release-harness.sh
+
+      - name: Release, rollback, lock and auto-deploy harness
+        run: bash tests/deploy/release-harness.sh
 
   docker:
     runs-on: ubuntu-latest

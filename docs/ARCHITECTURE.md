@@ -14,10 +14,12 @@ src/
                art/ (SVG characters, brand, icons), components/, screens/, styles/ (handwritten CSS, no framework)
 tests/
   unit/        Vitest: engine matrices, Traitor/Sacrifice/Auction powers, secret objectives, ties, ledger, bots, profile, 10,000-match simulation
-  integration/ Vitest + socket.io-client: full multiplayer server tests
+  integration/ Vitest + socket.io-client: full multiplayer server tests (including drain/auth tests and PostgreSQL store tests)
+  deploy/      release-harness.sh: local stubbed tests for release, rollback, lock and auto-deploy scripts
   e2e/         Playwright: real browser flows + 10 simulated human socket clients
 scripts/       load-test.ts, seed.ts, e2e-server.ts, QA capture helpers
-docs/          Rules, architecture, design system, testing, status, known issues, screenshots
+deploy/oracle/ Oracle Linux 9 / Ubuntu setup, release, rollback, status and auto-deploy scripts
+docs/          Rules, architecture, design system, testing, status, known issues, Oracle Linux 9 deployment guide, screenshots
 ```
 
 The engine has no I/O, no timers and no sockets. It is driven by explicit `now` timestamps and produces recipient-specific views.
@@ -51,6 +53,7 @@ Hidden choices, other players' locks, other players' objectives, the Traitor's i
 - Server → client: `room` (lobby view), `state` (recipient-specific public state), `chat`, `typing`, `toast`, `profile`, `kicked`.
 - Guest sessions use a random 256-bit token (header `x-guest-token` for REST, `auth` payload for sockets); no cookies are required, so the client can run on a static host with a separate API origin (`ALLOWED_ORIGINS`).
 - Timestamps: the server sends `serverNow` in every state; clients keep a clock offset and render countdowns locally without per-second broadcasts. Only phase changes emit events.
+- Internal deployment control (loopback only, not for browsers): `POST /api/internal/drain`, `POST /api/internal/drain/cancel`, `GET /api/internal/status`. They require `DEPLOY_TOKEN` in `x-deploy-token` (empty token disables them with 404), reject any request carrying proxy headers, require a loopback peer and use constant-time comparison. Caddy blocks `/api/internal/*` with 404 in the template. A token mismatch gets 403.
 
 ### RoomManager (server/rooms.ts)
 Owns rooms (`quick`, `private`, `practice`), membership, host migration, quick-match queue, chat, rate limits, reports, bot pacing and the 500 ms ticker that:
@@ -58,6 +61,8 @@ Owns rooms (`quick`, `private`, `practice`), membership, host migration, quick-m
 - lets bots act (each bot has a plan + scheduled decision time, generated only from its own public view),
 - sends caretaker actions for disconnected players after `DISCONNECT_GRACE_MS`,
 - finalizes finished matches: computes results, persists to the database (PostgreSQL or SQLite), emits results state.
+
+Draining: `RoomManager.draining` (set through the internal deploy endpoint) refuses new quick, practice, room-create/new-member join, start and rematch requests with `server_draining`, while existing matches continue and reconnect/auth keep working. Deployment scripts drain active matches up to a configurable timeout before restarting. In-memory rooms and match state are lost on restart; there is no zero-downtime mode.
 
 Reconnection: a socket disconnect marks the member disconnected (seat stays, a caretaker bot plays the seat after the grace period). Reconnecting with the same token rebinds the socket; the player receives fresh lobby + state (results included). In the lobby a disconnected member is removed after `LOBBY_GRACE_MS`, with host migration to the next connected human.
 
@@ -70,7 +75,7 @@ Reconnection: a socket disconnect marks the member disconnected (seat stays, a c
 ## Persistence (PostgreSQL on Supabase, or SQLite for local use)
 
 Two adapters implement the `DataStore` contract in `server/store.ts`; `RoomManager` and the REST routes await either one:
-- `pgStore.ts`: PostgreSQL through `pg`, used when `DATABASE_URL` is set (Supabase in the cloud setup). Tables, indexes and row level security are created on first start (`init`). BIGINT and aggregate values are converted from strings to numbers. `DATABASE_SSL=auto` encrypts connections to remote hosts without verifying the certificate (legacy/local); `verify` checks the certificate and hostname, using Node's CA store plus `DATABASE_SSL_CA` (Supabase's private CA `prod-ca-2021.crt`); `require` encrypts without verification; `disable` turns TLS off. SSL-related URL parameters are stripped so the chosen mode cannot be overridden by the URL. Oracle Linux 9 production uses `DATABASE_SSL=verify` with `/etc/trust-nobody-ca.crt`. A keep-alive query runs every 6 hours so a free Supabase project stays active.
+- `pgStore.ts`: PostgreSQL through `pg`, used when `DATABASE_URL` is set (Supabase in the cloud setup). Tables, indexes and row level security are created on first start (`init`). BIGINT and aggregate values are converted from strings to numbers. `DATABASE_SSL=auto` encrypts connections to remote hosts without verifying the certificate (legacy/local); `verify` checks the certificate and hostname, using Node's CA store plus `DATABASE_SSL_CA` (Supabase's private CA `prod-ca-2021.crt`); `require` encrypts without verification; `disable` turns TLS off. SSL-related URL parameters are stripped so the chosen mode cannot be overridden by the URL. Oracle Linux 9 production uses `DATABASE_SSL=verify` with `/etc/trust-nobody-ca.crt`. A keep-alive query runs every 6 hours so a free Supabase project stays active. If a legacy `auto`/`require` mode produces an unverified remote TLS connection, `PgStore` logs a warning at startup so verification is never silently bypassed.
 - `db.ts`: SQLite through `better-sqlite3`, used when `DATABASE_URL` is empty (local development, tests, single-host Docker). WAL mode; schema created and extended at startup (`ensureColumn`).
 
 Tables: `guests`, `matches`, `match_players`, `ledger`, `achievements`, `reports`, `analytics` (+ indexes on guest, match, ended_at, analytics name/time).
@@ -86,6 +91,14 @@ Tables: `guests`, `matches`, `match_players`, `ledger`, `achievements`, `reports
 - Memory: rooms are deleted on expiry (`ROOM_TTL_MS` after finish; lobby grace; empty rooms immediately). No unbounded per-room chat history (capped ring buffer) or timers.
 - Measured concurrency: see `TEST_REPORT.md` (local load test).
 
+## Deployment and release model (Oracle Linux 9)
+
+- Layout: `/opt/trust-nobody/repository` (git checkout owned by `opc`), `releases/<commit-sha>` (isolated, prepared releases), `current` and `previous` (root-owned symlinks switched atomically), `shared` (history and legacy migration backup). The systemd service runs with `WorkingDirectory=/opt/trust-nobody/current`; the runtime account `trustnobody` can read releases but cannot modify them. Dependencies are installed as `opc` only.
+- New releases are extracted with `git archive` into an isolated directory, installed with `npm ci --omit=dev`, validated by importing the server entry point, drained, activated with an atomic symlink rename, restarted and health-checked. A failed health check restores the previous symlink and restarts it without reinstalling dependencies. The last three releases are retained.
+- `release-ol9.sh` deploys a ref/commit/tag manually. `rollback-ol9.sh` rolls back to `previous` or a prepared commit/tag and never reverses database migrations. `status-ol9.sh` reports active/previous releases, history, state, timer and health.
+- Pull-based CI/CD: GitHub Actions CI (Node 22) runs typecheck, build, unit, integration, Playwright E2E, production/dev npm audits, bash syntax, ShellCheck and the release harness. The `Release` workflow is manually dispatched from `trust-nobody`, requires the commit to be the branch tip with a successful CI push run, waits on the `production` GitHub Environment (required reviewers), re-verifies and pushes a `release-YYYYMMDD-HHMMSS` tag. The server's systemd timer (`trust-nobody-autodeploy.timer`, default every 5 minutes) only runs `git fetch` over public HTTPS as `opc` and deploys newer approved tags on the branch. Failed/rolled-back releases are blocked by state until a newer tag supersedes them or an operator explicitly retries. The server stores no GitHub credentials and exposes no SSH to GitHub.
+- Full deployment, migration, limiting, draining and operational details: `docs/DEPLOY_ORACLE_OL9.md`.
+
 ## Client
 
 - Zustand store holds session, lobby, recipient-specific state, chat, settings (localStorage), clock offset.
@@ -96,4 +109,4 @@ Tables: `guests`, `matches`, `match_players`, `ledger`, `achievements`, `reports
 
 ## Configuration
 
-See `.env.example`. Server-only secrets stay in env. The build is a static `dist/` folder served by Fastify, or by any static host (set `VITE_` style same-origin proxy to the API; see README deployment section).
+See `.env.example`. Server-only secrets stay in env, including `DATABASE_URL` and the loopback deployment token `DEPLOY_TOKEN` (empty disables internal deploy endpoints; never shipped to the browser). The build is a static `dist/` folder served by Fastify, or by any static host (set `VITE_SERVER_URL` to the API; see README deployment section). Oracle Linux 9 auto-deploy settings live in `/etc/trust-nobody-autodeploy.conf`.

@@ -198,6 +198,13 @@ export class PgStore implements DataStore {
 
   constructor(connectionString: string, sslMode = 'auto', sslCaPath = '') {
     const conn = prepareConnection(connectionString, sslMode || 'auto', sslCaPath);
+    // Never let an unverified TLS connection stay silent. Production OL9 uses
+    // DATABASE_SSL=verify + DATABASE_SSL_CA; legacy auto/require setups warn.
+    if (conn.ssl && typeof conn.ssl === 'object' && conn.ssl.rejectUnauthorized === false) {
+      let dbHost = 'remote PostgreSQL host';
+      try { dbHost = new URL(conn.connectionString).hostname || dbHost; } catch { /* keep generic label */ }
+      console.warn(`[db] WARNING: TLS to ${dbHost} is encrypted but the certificate is NOT verified (DATABASE_SSL=${sslMode || 'auto'}). Use DATABASE_SSL=verify with DATABASE_SSL_CA for production.`);
+    }
     this.pool = new Pool({
       connectionString: conn.connectionString,
       ssl: conn.ssl,

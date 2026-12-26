@@ -31,7 +31,7 @@ clean() {
   v="${v#"${v%%[![:space:]]*}"}"
   v="${v%"${v##*[![:space:]]}"}"
   v="${v#\"}"; v="${v%\"}"
-  v="${v#$sq}"; v="${v%$sq}"
+  v="${v#"$sq"}"; v="${v%"$sq"}"
   printf '%s' "$v"
 }
 
@@ -45,7 +45,9 @@ ask() { # ask <prompt> <current value>
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
-[ -f "$REPO_DIR/package.json" ] && [ -f "$SCRIPT_DIR/trust-nobody.service" ] || die "Run this script from the repository: deploy/oracle/setup.sh"
+if [ ! -f "$REPO_DIR/package.json" ] || [ ! -f "$SCRIPT_DIR/trust-nobody.service" ]; then
+  die "Run this script from the repository: deploy/oracle/setup.sh"
+fi
 
 DATABASE_URL="$(ask 'Supabase DATABASE_URL (Session pooler connection string)' "${TN_DATABASE_URL:-}")"
 DOMAIN="$(ask 'Server hostname (for example 140.238.10.20.sslip.io or game.example.com)' "${TN_DOMAIN:-}")"
@@ -134,7 +136,7 @@ fi
 sed "s|__DOMAIN__|${DOMAIN}|g" "$SCRIPT_DIR/Caddyfile" > /etc/caddy/Caddyfile
 
 log "Starting the services"
-cp "$SCRIPT_DIR/trust-nobody.service" "$SERVICE_FILE"
+sed "s|^WorkingDirectory=/opt/trust-nobody/current$|WorkingDirectory=${APP_DIR}|" "$SCRIPT_DIR/trust-nobody.service" > "$SERVICE_FILE"
 systemctl daemon-reload
 systemctl enable caddy >/dev/null
 systemctl enable trust-nobody >/dev/null

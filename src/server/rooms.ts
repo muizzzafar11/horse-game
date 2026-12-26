@@ -30,6 +30,17 @@ export interface ServerConfig {
   lobbyDisconnectGraceMs: number;
   roomMax: number;
   fastMatches: boolean;
+  deployToken: string;
+}
+
+export interface DrainStatus {
+  draining: boolean;
+  activeMatches: number;
+  activeRooms: number;
+  lobbies: number;
+  connectedHumans: number;
+  onlineSockets: number;
+  time: number;
 }
 
 export function loadConfig(): ServerConfig {
@@ -56,6 +67,8 @@ export function loadConfig(): ServerConfig {
     lobbyDisconnectGraceMs: Number(env.LOBBY_GRACE_MS || 20000),
     roomMax: Number(env.ROOM_MAX || 400),
     fastMatches: env.FAST_MATCHES === 'true',
+    // Shared secret for local loopback-only deployment control endpoints.
+    deployToken: env.DEPLOY_TOKEN || '',
   };
 }
 
@@ -127,7 +140,7 @@ const zCreate = z.object({ bots: z.boolean().optional(), durations: z.enum(['nor
 const zJoin = z.object({ code: z.string().min(4).max(10), asSpectator: z.boolean().optional() });
 const zAction = z.object({ action: z.unknown() });
 const zReport = z.object({ targetName: z.string().min(1).max(40), reason: z.string().min(1).max(300) });
-const zAnalytics = z.object({ name: z.string().min(1).max(50), meta: z.record(z.unknown()).optional() });
+const zAnalytics = z.object({ name: z.string().min(1).max(50), meta: z.record(z.string(), z.unknown()).optional() });
 
 export function sanitizeText(raw: unknown, maxLen: number): string {
   if (typeof raw !== 'string') return '';
@@ -150,6 +163,7 @@ export class RoomManager {
   private readonly characterByGuest = new Map<string, number>();
   private readonly loginAttempts = new Map<string, { count: number; resetAt: number }>();
   private tickTimer: ReturnType<typeof setInterval> | null = null;
+  private draining = false;
 
   constructor(private readonly io: Server, private readonly store: DataStore, readonly config: ServerConfig) {}
 
@@ -163,6 +177,36 @@ export class RoomManager {
   stop() {
     if (this.tickTimer) clearInterval(this.tickTimer);
     this.tickTimer = null;
+  }
+
+  // ---------- deployment drain ----------
+  isDraining(): boolean { return this.draining; }
+
+  beginDrain(): DrainStatus {
+    this.draining = true;
+    return this.drainStatus();
+  }
+
+  cancelDrain(): DrainStatus {
+    this.draining = false;
+    return this.drainStatus();
+  }
+
+  drainStatus(): DrainStatus {
+    let activeMatches = 0, activeRooms = 0, lobbies = 0, onlineSockets = 0, connectedHumans = 0;
+    for (const room of this.rooms.values()) {
+      if (room.status === 'playing' && room.engine) activeMatches++;
+      if (room.status !== 'finished') activeRooms++;
+      if (room.status === 'lobby') lobbies++;
+    }
+    for (const sock of this.io.sockets.sockets.values()) {
+      onlineSockets++;
+      if ((sock as any).data?.guestId) connectedHumans++;
+    }
+    return {
+      draining: this.draining, activeMatches, activeRooms, lobbies,
+      connectedHumans, onlineSockets, time: Date.now(),
+    };
   }
 
   // ---------- socket setup ----------
@@ -482,6 +526,7 @@ export class RoomManager {
   private async handleQuickPlay(socket: Socket): Promise<Ack> {
     const guest = await this.guest(socket);
     if (!guest) return { ok: false, error: 'not_authenticated' };
+    if (this.draining) return { ok: false, error: 'server_draining' };
     const now = Date.now();
     this.leaveOtherRooms(socket, guest.id);
     let room: Room | undefined;
@@ -519,6 +564,7 @@ export class RoomManager {
   private async handlePractice(socket: Socket): Promise<Ack> {
     const guest = await this.guest(socket);
     if (!guest) return { ok: false, error: 'not_authenticated' };
+    if (this.draining) return { ok: false, error: 'server_draining' };
     if (this.rooms.size >= this.config.roomMax) return { ok: false, error: 'server_busy' };
     this.leaveOtherRooms(socket, guest.id);
     const room = this.makeRoom('practice', null, guest.id, { bots: true, durations: 'normal' });
@@ -532,6 +578,7 @@ export class RoomManager {
   private async handleRoomCreate(socket: Socket, payload: unknown): Promise<Ack> {
     const guest = await this.guest(socket);
     if (!guest) return { ok: false, error: 'not_authenticated' };
+    if (this.draining) return { ok: false, error: 'server_draining' };
     const parsed = zCreate.safeParse(payload ?? {});
     if (!parsed.success) return { ok: false, error: 'bad_request' };
     if (this.rooms.size >= this.config.roomMax) return { ok: false, error: 'server_busy' };
@@ -564,6 +611,7 @@ export class RoomManager {
       this.rebind(socket, guest.id, room);
       return { ok: true, roomId: room.id, code: room.code };
     }
+    if (this.draining) return { ok: false, error: 'server_draining' };
     this.leaveOtherRooms(socket, guest.id, room.id);
     if (room.status === 'lobby' && !joinAsSpectator) {
       if (room.members.size >= 10) return { ok: false, error: 'room_full' };
@@ -676,6 +724,7 @@ export class RoomManager {
   }
 
   private startMatch(room: Room, checkRequirements = false): Ack {
+    if (this.draining) return { ok: false, error: 'server_draining' };
     if (room.status === 'playing') return { ok: false, error: 'already_started' };
     const connected = [...room.members.values()].filter((m) => m.connected);
     for (const m of room.members.values()) {
@@ -753,6 +802,7 @@ export class RoomManager {
   private async handleRematch(socket: Socket): Promise<Ack> {
     const guest = await this.guest(socket);
     if (!guest) return { ok: false, error: 'not_authenticated' };
+    if (this.draining) return { ok: false, error: 'server_draining' };
     const roomId = this.playerRoom.get(guest.id);
     const room = roomId ? this.rooms.get(roomId) : undefined;
     if (!room) return { ok: false, error: 'not_in_room' };
@@ -1194,8 +1244,8 @@ export class RoomManager {
   tick() {
     const now = Date.now();
     for (const room of [...this.rooms.values()]) {
-      // quick play auto-start
-      if (room.type === 'quick' && room.status === 'lobby') {
+      // quick play auto-start (paused while draining for a deployment)
+      if (room.type === 'quick' && room.status === 'lobby' && !this.draining) {
         const connected = [...room.members.values()].filter((m) => m.connected);
         if (connected.length >= 10) {
           this.startMatch(room);

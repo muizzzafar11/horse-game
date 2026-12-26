@@ -1,0 +1,35 @@
+[Unit]
+Description=TRUST NOBODY approved release check and pull deployment
+Documentation=https://github.com/muizzzafar11/trust-nobody
+After=network-online.target trust-nobody.service
+Wants=network-online.target
+ConditionPathExists=/opt/trust-nobody/repository/deploy/oracle/auto-deploy-ol9.sh
+ConditionPathExists=/etc/trust-nobody.env
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+WorkingDirectory=/opt/trust-nobody/repository
+ExecStart=/bin/bash /opt/trust-nobody/repository/deploy/oracle/auto-deploy-ol9.sh
+TimeoutStartSec=900
+Nice=10
+IOSchedulingClass=idle
+# Resource guard for npm ci + git fetch + health checks. The live game service
+# keeps priority (OOMScoreAdjust=-200 in its drop-in); a killed deployment is
+# rolled back and retried only by explicit approval.
+MemoryHigh=320M
+MemoryMax=448M
+MemorySwapMax=1536M
+CPUQuota=100%
+TasksMax=192
+OOMScoreAdjust=300
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=full
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+UMask=0022

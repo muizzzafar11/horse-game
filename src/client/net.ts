@@ -29,6 +29,7 @@ const ERRORS: Record<string, string> = {
   phase_closed: 'This phase is closed.',
   not_eligible: 'You cannot act in this phase.',
   server_busy: 'The vault is full right now. Try again in a moment.',
+  server_draining: 'The server is restarting soon. Try again in a moment.',
   offline: 'Connection lost. Reconnecting…',
   timeout: 'The server did not answer. Try again.',
   bad_username: 'Username must be 3-16 characters: a-z, 0-9, underscore.',

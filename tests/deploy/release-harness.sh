@@ -1,0 +1,448 @@
+#!/usr/bin/env bash
+# Local test harness for the Oracle Linux 9 release scripts.
+# It uses a real local git repository and small stubs for npm, curl and
+# systemctl. It tests release switching, automatic rollback on failed health
+# checks, build failure handling, retention, rollback commands, deployment
+# locking, auto-deploy tag selection, failed-release blocking, rollback
+# protection and explicit retry. It does not test systemd, SELinux, Caddy,
+# firewalld or a real Oracle Linux host.
+set -Eeuo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+if [ -x /tmp/tn-node22/bin/node ]; then
+  PATH="/tmp/tn-node22/bin:${PATH}"
+  export PATH
+fi
+NODE_BIN="$(command -v node)"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/tn-deploy-test.XXXXXX")"
+BG_PID=""
+cleanup() {
+  if [ -n "$BG_PID" ]; then
+    kill "$BG_PID" 2>/dev/null || true
+    wait "$BG_PID" 2>/dev/null || true
+  fi
+  if [ "${TN_TEST_KEEP:-0}" = "1" ]; then
+    echo "Test workspace kept at ${WORK}"
+  else
+    rm -rf "$WORK"
+  fi
+}
+trap cleanup EXIT
+
+PASS=0
+FAIL=0
+OUT="${WORK}/out.log"
+pass() { PASS=$((PASS + 1)); echo "ok - $*"; }
+fail() {
+  FAIL=$((FAIL + 1))
+  echo "NOT OK - $*" >&2
+  if [ -f "$OUT" ]; then tail -n 25 "$OUT" | sed 's/^/    | /' >&2; fi
+}
+check_eq() {
+  if [ "$1" = "$2" ]; then pass "$3"; else echo "  expected: [$2]" >&2; echo "  actual:   [$1]" >&2; fail "$3"; fi
+}
+check_ne() {
+  if [ "$1" != "$2" ]; then pass "$3"; else echo "  both values: [$1]" >&2; fail "$3"; fi
+}
+check_contains() {
+  if printf '%s' "$1" | grep -Fq -- "$2"; then pass "$3"; else echo "  missing text: [$2]" >&2; fail "$3"; fi
+}
+check_not_contains() {
+  if printf '%s' "$1" | grep -Fq -- "$2"; then echo "  unexpected text: [$2]" >&2; fail "$3"; else pass "$3"; fi
+}
+check_file() {
+  if [ -e "$1" ]; then pass "$2"; else echo "  missing file: $1" >&2; fail "$2"; fi
+}
+check_no_file() {
+  if [ -e "$1" ]; then echo "  unexpected file: $1" >&2; fail "$2"; else pass "$2"; fi
+}
+run() {
+  set +e
+  "$@" >"$OUT" 2>&1
+  RC=$?
+  set -e
+}
+
+STUBS="${WORK}/stubs"
+mkdir -p "$STUBS"
+cat > "${STUBS}/npm" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'npm %s\n' "$*" >> "${TN_TEST_NPM_LOG:?}"
+version="$("${TN_NODE:-node}" -e "console.log(require('./package.json').version)")"
+if [ "$version" = "9.9.9" ]; then
+  echo "simulated npm ci failure for version 9.9.9" >&2
+  exit 1
+fi
+mkdir -p node_modules/tsx node_modules/.bin
+printf '{"name":"tsx","version":"stub"}\n' > node_modules/tsx/package.json
+printf '{}\n' > node_modules/.package-lock.json
+EOF
+cat > "${STUBS}/curl" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+args=("$@")
+url="${args[${#args[@]}-1]}"
+case "$url" in
+  *"/api/internal/drain"|*"/api/internal/status")
+    cfg=""
+    i=0
+    while [ "$i" -lt "${#args[@]}" ]; do
+      if [ "${args[$i]}" = "--config" ]; then
+        i=$((i + 1))
+        cfg="${args[$i]:-}"
+      fi
+      i=$((i + 1))
+    done
+    if [ -z "$cfg" ] || [ ! -f "$cfg" ]; then echo "missing curl config" >&2; exit 22; fi
+    if ! grep -Fq "x-deploy-token: ${TN_TEST_TOKEN:-}" "$cfg"; then echo "bad deploy token" >&2; exit 22; fi
+    if [ "${TN_TEST_DRAIN_FAIL:-0}" = "1" ]; then echo "simulated drain failure" >&2; exit 22; fi
+    if [ "${url##*/}" = "status" ]; then
+      printf '{"draining":true,"activeMatches":%s}\n' "${TN_TEST_ACTIVE_MATCHES:-0}"
+    else
+      printf '{"ok":true}\n'
+    fi
+    exit 0
+    ;;
+  *"/api/health")
+    if [ "${TN_TEST_HEALTH_FAIL_ALL:-0}" = "1" ] || [ -f "${TN_APP_ROOT}/current/UNHEALTHY" ]; then
+      echo "unhealthy release" >&2
+      exit 22
+    fi
+    printf '{"ok":true}\n'
+    exit 0
+    ;;
+  *)
+    printf '{"ok":true}\n'
+    exit 0
+    ;;
+esac
+EOF
+cat > "${STUBS}/systemctl" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+chmod +x "${STUBS}/npm" "${STUBS}/curl" "${STUBS}/systemctl"
+
+export TN_TEST_MODE=1
+export TN_APP_ROOT="${WORK}/app"
+export TN_REPO_DIR_UNUSED=""
+export TN_DEPLOY_USER=opc
+export TN_BRANCH=trust-nobody
+export TN_DOMAIN=""
+export TN_NODE="$NODE_BIN"
+export TN_NPM="${STUBS}/npm"
+export TN_CURL="${STUBS}/curl"
+export TN_SYSTEMCTL="${STUBS}/systemctl"
+export TN_CA_FILE="${WORK}/ca.crt"
+export TN_CADDYFILE="${WORK}/Caddyfile"
+export TN_ENV_FILE="${WORK}/trust-nobody.env"
+export TN_AUTO_DEPLOY_CONF="${WORK}/trust-nobody-autodeploy.conf"
+export TN_SYSTEMD_DIR="${WORK}/systemd"
+export TN_STATE_DIR="${WORK}/state"
+export TN_STATE_FILE="${WORK}/state/auto-deploy.state"
+export TN_HISTORY_FILE="${WORK}/app/shared/deploy-history.log"
+export TN_LOCK_FILE="${WORK}/trust-nobody-deploy.lock"
+export TN_NPM_CACHE_DIR="${WORK}/npm-cache"
+export TN_TEST_NPM_LOG="${WORK}/npm.log"
+export TN_TEST_TOKEN="test-token-0123456789abcdef0123456789abcdef"
+export TN_HEALTH_RETRIES=1
+export TN_HEALTH_SLEEP=0
+export TN_HTTPS_RETRIES=1
+export TN_HTTPS_SLEEP=0
+export TN_DRAIN_POLL_SECONDS=0
+export TN_KEEP_RELEASES=3
+export TN_MIN_FREE_MB=1
+export TN_VALIDATE_RELEASE=0
+export TN_SKIP_PUBLIC_CHECK=1
+
+mkdir -p "$TN_APP_ROOT/releases" "$TN_APP_ROOT/shared" "$TN_STATE_DIR" "$TN_SYSTEMD_DIR"
+printf 'DEPLOY_TOKEN=%s\n' "$TN_TEST_TOKEN" > "$TN_ENV_FILE"
+chmod 600 "$TN_ENV_FILE"
+cat > "$TN_AUTO_DEPLOY_CONF" <<'EOF'
+AUTO_DEPLOY_ENABLED=true
+AUTO_DEPLOY_INTERVAL=5min
+DRAIN_TIMEOUT_SECONDS=180
+EOF
+printf '[Unit]\nDescription=test\n' > "${TN_SYSTEMD_DIR}/trust-nobody.service"
+: > "$TN_TEST_NPM_LOG"
+
+ORIGIN="${WORK}/origin.git"
+SEED="${WORK}/seed"
+REPO="${TN_APP_ROOT}/repository"
+git init --bare -b trust-nobody "$ORIGIN" >/dev/null 2>&1
+mkdir -p "${SEED}/src/server"
+git init -b trust-nobody "$SEED" >/dev/null 2>&1
+git -C "$SEED" config user.email "test@example.invalid"
+git -C "$SEED" config user.name "Release Test"
+printf '{"name":"trust-nobody-fixture","version":"1.0.0","private":true,"dependencies":{"tsx":"^4.19.2"}}\n' > "${SEED}/package.json"
+printf '{}\n' > "${SEED}/package-lock.json"
+printf 'export const fixture = true;\n' > "${SEED}/src/server/index.ts"
+git -C "$SEED" add -A
+git -C "$SEED" commit -m "Release A" >/dev/null
+git -C "$SEED" remote add origin "$ORIGIN"
+TAG_A="release-20260101-000001"
+git -C "$SEED" tag "$TAG_A"
+git -C "$SEED" push -u origin trust-nobody >/dev/null 2>&1
+git -C "$SEED" push origin "refs/tags/${TAG_A}" >/dev/null 2>&1
+SHA_A="$(git -C "$SEED" rev-parse HEAD)"
+git clone "$ORIGIN" "$REPO" >/dev/null 2>&1
+
+new_commit() {
+  local msg="$1" tag="${2:-}" version="${3:-1.0.0}" unhealthy="${4:-0}"
+  printf '{"name":"trust-nobody-fixture","version":"%s","private":true,"dependencies":{"tsx":"^4.19.2"}}\n' "$version" > "${SEED}/package.json"
+  printf '// %s\n' "$msg" >> "${SEED}/src/server/index.ts"
+  if [ "$unhealthy" = "1" ]; then : > "${SEED}/UNHEALTHY"; else rm -f "${SEED}/UNHEALTHY"; fi
+  git -C "$SEED" add -A
+  git -C "$SEED" commit -m "$msg" >/dev/null
+  if [ -n "$tag" ]; then git -C "$SEED" tag "$tag"; fi
+  git -C "$SEED" push origin trust-nobody >/dev/null 2>&1
+  if [ -n "$tag" ]; then git -C "$SEED" push origin "refs/tags/${tag}" >/dev/null 2>&1; fi
+}
+
+active_sha() { basename "$(readlink "${TN_APP_ROOT}/current" 2>/dev/null || echo none)"; }
+previous_sha() {
+  if [ -L "${TN_APP_ROOT}/previous" ]; then basename "$(readlink "${TN_APP_ROOT}/previous")"; else echo none; fi
+}
+npm_calls() { wc -l < "$TN_TEST_NPM_LOG" | tr -d ' '; }
+state_val() {
+  [ -f "$TN_STATE_FILE" ] || { echo ""; return 0; }
+  grep -E "^${1}=" "$TN_STATE_FILE" | tail -n 1 | cut -d= -f2- || true
+}
+history_last_status() { tail -n 1 "$TN_HISTORY_FILE" | cut -f2; }
+release_script="${ROOT}/deploy/oracle/release-ol9.sh"
+rollback_script="${ROOT}/deploy/oracle/rollback-ol9.sh"
+auto_script="${ROOT}/deploy/oracle/auto-deploy-ol9.sh"
+status_script="${ROOT}/deploy/oracle/status-ol9.sh"
+
+# 1. Initial deploy A.
+run bash "$release_script" --ref origin/trust-nobody
+check_eq "$RC" "0" "manual deploy of release A succeeds"
+check_contains "$(cat "$OUT")" "All active matches finished; drain complete." "deploy uses the token-protected drain endpoint"
+check_eq "$(active_sha)" "$SHA_A" "current symlink points to release A"
+check_eq "$(previous_sha)" "none" "previous symlink is empty after first release"
+check_eq "$(npm_calls)" "1" "release A installed dependencies once as the deployment user"
+check_not_contains "$(cat "$OUT")" "$TN_TEST_TOKEN" "deploy output does not leak DEPLOY_TOKEN"
+
+# Auto-deploy with no newer approved tag does nothing.
+run bash "$auto_script"
+check_eq "$RC" "0" "auto-deploy with only the active tag is a no-op"
+check_eq "$(active_sha)" "$SHA_A" "auto-deploy keeps release A when no newer tag exists"
+check_eq "$(npm_calls)" "1" "auto-deploy does not reinstall dependencies when no release is eligible"
+
+# 2. Deploy B.
+new_commit "Release B" "release-20260101-000002" "1.1.0" "0"
+SHA_B="$(git -C "$SEED" rev-parse HEAD)"
+TAG_B="release-20260101-000002"
+run bash "$release_script" --ref origin/trust-nobody
+check_eq "$RC" "0" "manual deploy of release B succeeds"
+check_eq "$(active_sha)" "$SHA_B" "current symlink points to release B"
+check_eq "$(previous_sha)" "$SHA_A" "previous symlink points to release A"
+check_eq "$(history_last_status)" "success" "history records a successful deployment"
+check_eq "$(npm_calls)" "2" "release B installed dependencies once"
+
+# 3. Roll back to previous (A) and confirm no dependency installation.
+run bash "$rollback_script" --to-previous
+check_eq "$RC" "0" "rollback --to-previous succeeds"
+check_eq "$(active_sha)" "$SHA_A" "rollback switches current back to release A"
+check_eq "$(previous_sha)" "$SHA_B" "rollback records release B as previous"
+check_eq "$(npm_calls)" "2" "rollback does not reinstall dependencies"
+check_eq "$(state_val BLOCKED_SHA)" "$SHA_B" "rollback blocks the rolled-back release commit in auto-deploy state"
+check_eq "$(state_val BLOCKED_TAG)" "$TAG_B" "rollback blocks the rolled-back release tag in auto-deploy state"
+
+# 4. Roll back to a specified commit (B).
+run bash "$rollback_script" --to-commit "$SHA_B"
+check_eq "$RC" "0" "rollback --to-commit SHA succeeds"
+check_eq "$(active_sha)" "$SHA_B" "rollback --to-commit selects release B"
+check_eq "$(previous_sha)" "$SHA_A" "rollback --to-commit sets previous to release A"
+check_eq "$(npm_calls)" "2" "rollback --to-commit reuses prepared dependencies"
+run bash "$rollback_script" --list
+check_eq "$RC" "0" "rollback --list succeeds"
+check_contains "$(cat "$OUT")" "$SHA_B" "rollback --list shows the active release"
+check_contains "$(cat "$OUT")" "rollback" "rollback --list shows deployment history"
+
+# 5. Deploy C and D; retention keeps the last three successful releases.
+new_commit "Release C" "release-20260101-000003" "1.2.0" "0"
+SHA_C="$(git -C "$SEED" rev-parse HEAD)"
+run bash "$release_script" --ref origin/trust-nobody
+check_eq "$RC" "0" "manual deploy of release C succeeds"
+check_eq "$(previous_sha)" "$SHA_B" "previous symlink points to release B after deploying C"
+
+new_commit "Release D" "release-20260101-000004" "1.3.0" "0"
+SHA_D="$(git -C "$SEED" rev-parse HEAD)"
+TAG_D="release-20260101-000004"
+run bash "$release_script" --ref origin/trust-nobody
+check_eq "$RC" "0" "manual deploy of release D succeeds"
+check_eq "$(active_sha)" "$SHA_D" "current symlink points to release D"
+check_eq "$(previous_sha)" "$SHA_C" "previous symlink points to release C"
+check_eq "$(npm_calls)" "4" "releases C and D each installed dependencies once"
+check_file "${TN_APP_ROOT}/releases/${SHA_D}" "newest release D directory is retained"
+check_file "${TN_APP_ROOT}/releases/${SHA_C}" "previous release C directory is retained"
+check_file "${TN_APP_ROOT}/releases/${SHA_B}" "third newest successful release B directory is retained"
+check_no_file "${TN_APP_ROOT}/releases/${SHA_A}" "oldest release A was pruned after four successful deployments"
+
+# 6. Manual rollback is not undone by auto-deploy.
+run bash "$rollback_script" --to-previous
+check_eq "$RC" "0" "manual rollback from D to C succeeds"
+check_eq "$(active_sha)" "$SHA_C" "active release is C after rollback"
+check_eq "$(state_val BLOCKED_TAG)" "$TAG_D" "rollback blocks tag D"
+run bash "$auto_script"
+check_eq "$RC" "0" "auto-deploy timer run after manual rollback exits cleanly"
+check_eq "$(active_sha)" "$SHA_C" "auto-deploy does not undo manual rollback"
+check_eq "$(npm_calls)" "4" "auto-deploy does not build anything while rollback protection is active"
+check_contains "$(cat "$OUT")" "No newer approved release found" "auto-deploy reports no eligible release after rollback"
+
+# 7. A newer approved release supersedes the rollback floor.
+new_commit "Release E" "release-20260101-000005" "1.4.0" "0"
+SHA_E="$(git -C "$SEED" rev-parse HEAD)"
+TAG_E="release-20260101-000005"
+run bash "$auto_script"
+check_eq "$RC" "0" "auto-deploy deploys newer approved release E"
+check_eq "$(active_sha)" "$SHA_E" "active release is E after auto-deploy"
+check_eq "$(previous_sha)" "$SHA_C" "previous release is C after auto-deploy E"
+check_eq "$(npm_calls)" "5" "auto-deploy E installed dependencies once"
+check_eq "$(state_val BLOCKED_TAG)" "" "successful auto-deploy clears rollback blocking markers"
+check_eq "$(state_val LAST_OK_TAG)" "$TAG_E" "auto-deploy state records the last successful tag"
+
+# 8. A failed health check auto-restores the previous release without npm ci.
+new_commit "Release F unhealthy" "release-20260101-000006" "1.5.0" "1"
+SHA_F="$(git -C "$SEED" rev-parse HEAD)"
+TAG_F="release-20260101-000006"
+run bash "$auto_script"
+check_ne "$RC" "0" "auto-deploy exits non-zero when new release F is unhealthy"
+check_eq "$(active_sha)" "$SHA_E" "failed health check restores previous release E"
+check_eq "$(previous_sha)" "$SHA_C" "previous symlink is restored to C after failed deployment"
+check_no_file "${TN_APP_ROOT}/releases/${SHA_F}" "failed release F directory is removed"
+check_eq "$(state_val LAST_FAILED_TAG)" "$TAG_F" "failed tag F is recorded in auto-deploy state"
+check_eq "$(state_val LAST_FAILED_SHA)" "$SHA_F" "failed commit F is recorded in auto-deploy state"
+check_eq "$(npm_calls)" "6" "release F was built once before its health check failed"
+check_contains "$(cat "$OUT")" "Restoring previous release" "failed deployment logs the automatic rollback"
+check_contains "$(cat "$OUT")" "healthy again" "automatic rollback confirms the restored release is healthy"
+
+# 9. The same failed release is not retried automatically.
+run bash "$auto_script"
+check_eq "$RC" "0" "auto-deploy after failed F is a no-op"
+check_eq "$(active_sha)" "$SHA_E" "active release stays E; failed F is not retried"
+check_eq "$(npm_calls)" "6" "no new npm ci for the blocked failed release"
+check_eq "$(state_val LAST_FAILED_TAG)" "$TAG_F" "failed tag marker remains until superseded or retried"
+check_contains "$(cat "$OUT")" "No newer approved release found" "auto-deploy reports the failed release as ineligible"
+
+# 10. A newer approved release supersedes the failed tag.
+new_commit "Release G" "release-20260101-000007" "1.6.0" "0"
+SHA_G="$(git -C "$SEED" rev-parse HEAD)"
+run bash "$auto_script"
+check_eq "$RC" "0" "auto-deploy deploys newer healthy release G"
+check_eq "$(active_sha)" "$SHA_G" "active release is G after superseding failed F"
+check_eq "$(previous_sha)" "$SHA_E" "previous release is E after deploying G"
+check_eq "$(npm_calls)" "7" "release G installed dependencies once"
+check_eq "$(state_val LAST_FAILED_TAG)" "" "successful deploy G clears failed tag markers"
+
+# 11. Manual rollback from G to E is protected; explicit retry redeploys G.
+run bash "$rollback_script" --to-previous
+check_eq "$RC" "0" "manual rollback from G to E succeeds"
+check_eq "$(active_sha)" "$SHA_E" "active release is E after rollback from G"
+run bash "$auto_script"
+check_eq "$RC" "0" "auto-deploy after rollback from G exits cleanly"
+check_eq "$(active_sha)" "$SHA_E" "auto-deploy does not redeploy rolled-back G"
+check_eq "$(npm_calls)" "7" "no dependency installation while rollback protection is active"
+run bash "$auto_script" --retry
+check_eq "$RC" "0" "auto-deploy --retry succeeds"
+check_eq "$(active_sha)" "$SHA_G" "explicit retry redeploys the rolled-back approved release G"
+check_eq "$(state_val BLOCKED_TAG)" "" "explicit retry clears rollback blocking markers"
+check_eq "$(npm_calls)" "7" "retry reuses already prepared release G without npm ci"
+
+# 12. A failed npm ci leaves the active release untouched and is blocked.
+new_commit "Release I bad dependencies" "release-20260101-000008" "9.9.9" "0"
+SHA_I="$(git -C "$SEED" rev-parse HEAD)"
+TAG_I="release-20260101-000008"
+run bash "$auto_script"
+check_ne "$RC" "0" "auto-deploy exits non-zero when npm ci fails for release I"
+check_eq "$(active_sha)" "$SHA_G" "failed dependency installation leaves active release G untouched"
+check_eq "$(previous_sha)" "$SHA_E" "failed dependency installation does not change previous symlink"
+check_no_file "${TN_APP_ROOT}/releases/${SHA_I}" "incomplete release I directory is removed"
+check_eq "$(state_val LAST_FAILED_TAG)" "$TAG_I" "failed npm ci tag I is recorded"
+check_eq "$(npm_calls)" "8" "release I attempted npm ci once and failed"
+run bash "$auto_script"
+check_eq "$RC" "0" "failed release I is not retried automatically"
+check_eq "$(npm_calls)" "8" "no repeat npm ci attempt for failed release I"
+check_eq "$(active_sha)" "$SHA_G" "active release remains G after blocked failure"
+
+# 13. Auto-deploy disabled in config.
+new_commit "Release H" "release-20260101-000009" "1.7.0" "0"
+SHA_H="$(git -C "$SEED" rev-parse HEAD)"
+TAG_H="release-20260101-000009"
+sed -i.bak 's/^AUTO_DEPLOY_ENABLED=.*/AUTO_DEPLOY_ENABLED=false/' "$TN_AUTO_DEPLOY_CONF"
+rm -f "${TN_AUTO_DEPLOY_CONF}.bak"
+run bash "$auto_script"
+check_eq "$RC" "0" "auto-deploy exits 0 when disabled"
+check_contains "$(cat "$OUT")" "disabled" "auto-deploy reports that it is disabled"
+check_eq "$(active_sha)" "$SHA_G" "disabled auto-deploy does not deploy release H"
+check_eq "$(npm_calls)" "8" "disabled auto-deploy does not install dependencies"
+sed -i.bak 's/^AUTO_DEPLOY_ENABLED=.*/AUTO_DEPLOY_ENABLED=true/' "$TN_AUTO_DEPLOY_CONF"
+rm -f "${TN_AUTO_DEPLOY_CONF}.bak"
+
+# 14. Concurrent deployments are prevented by the deployment lock.
+git -C "$REPO" fetch --tags origin >/dev/null 2>&1
+HOLDER="${ROOT}/deploy/oracle/common-ol9.sh"
+bash -c 'source "$1"; TN_TEST_MODE=1; acquire_lock; sleep 4; release_lock' _ "$HOLDER" >"${WORK}/holder.log" 2>&1 &
+BG_PID=$!
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  [ -d "${TN_LOCK_FILE}.d" ] && break
+  sleep 0.2
+done
+run bash "$release_script" --tag "$TAG_H" --no-fetch
+check_ne "$RC" "0" "concurrent manual deployment is refused by the deployment lock"
+check_contains "$(cat "$OUT")" "Another deployment operation is running" "lock refusal gives a clear message"
+check_eq "$(active_sha)" "$SHA_G" "refused concurrent deployment leaves active release unchanged"
+check_no_file "${TN_APP_ROOT}/releases/${SHA_H}" "refused concurrent deployment builds nothing"
+wait "$BG_PID" 2>/dev/null || true
+BG_PID=""
+run bash "$release_script" --tag "$TAG_H" --no-fetch --retry
+check_eq "$RC" "0" "deployment succeeds after the lock is released"
+check_eq "$(active_sha)" "$SHA_H" "release H is active after unlocking"
+check_eq "$(state_val LAST_FAILED_TAG)" "" "manual --retry clears failed auto-deploy markers"
+check_contains "$(cat "$OUT")" "Deployment finished" "manual deployment reports success"
+
+# 15. Rollback target health failure recovers the original release (exit 3).
+: > "${TN_APP_ROOT}/releases/${SHA_E}/UNHEALTHY"
+run bash "$rollback_script" --to-commit "$SHA_E"
+check_eq "$RC" "3" "rollback to unhealthy release exits with code 3"
+check_eq "$(active_sha)" "$SHA_H" "failed rollback restores the original active release H"
+check_eq "$(previous_sha)" "$SHA_G" "failed rollback restores the previous symlink to G"
+check_eq "$(history_last_status)" "rollback-failed" "failed rollback is recorded in history"
+rm -f "${TN_APP_ROOT}/releases/${SHA_E}/UNHEALTHY"
+
+# 16. A tag on another branch is not an approved release for this branch.
+git -C "$SEED" checkout -b side-branch >/dev/null 2>&1
+printf '{"name":"trust-nobody-fixture","version":"1.8.0","private":true,"dependencies":{"tsx":"^4.19.2"}}\n' > "${SEED}/package.json"
+printf '// side branch\n' >> "${SEED}/src/server/index.ts"
+git -C "$SEED" add -A
+git -C "$SEED" commit -m "Side branch commit" >/dev/null
+SIDE_TAG="release-20260101-009999"
+git -C "$SEED" tag "$SIDE_TAG"
+git -C "$SEED" push origin "refs/tags/${SIDE_TAG}" >/dev/null 2>&1
+git -C "$SEED" checkout trust-nobody >/dev/null 2>&1
+run bash "$auto_script" --retry
+check_eq "$RC" "0" "auto-deploy ignores a tag that is not on the configured branch"
+check_eq "$(active_sha)" "$SHA_H" "active release H stays active when only an off-branch tag is newer"
+check_eq "$(npm_calls)" "9" "no build for the off-branch tag"
+check_contains "$(cat "$OUT")" "not on origin/trust-nobody" "auto-deploy logs why the off-branch tag was skipped"
+
+# 17. Status script reports release, history, auto-deploy state and health.
+run bash "$status_script"
+check_eq "$RC" "0" "status-ol9.sh reports healthy local backend"
+check_contains "$(cat "$OUT")" "Active release (current): ${SHA_H}" "status shows the active release"
+check_contains "$(cat "$OUT")" "AUTO_DEPLOY_ENABLED=true" "status shows auto-deploy config"
+check_contains "$(cat "$OUT")" "local_health=OK" "status summary shows local health OK"
+
+# 18. Rollback target health failure where the original is also unhealthy (exit 4).
+: > "${TN_APP_ROOT}/releases/${SHA_E}/UNHEALTHY"
+: > "${TN_APP_ROOT}/releases/${SHA_H}/UNHEALTHY"
+run bash "$rollback_script" --to-commit "$SHA_E"
+check_eq "$RC" "4" "rollback exits with code 4 when both target and original are unhealthy"
+check_eq "$(active_sha)" "$SHA_H" "current symlink still points to the original release after exit 4"
+rm -f "${TN_APP_ROOT}/releases/${SHA_E}/UNHEALTHY" "${TN_APP_ROOT}/releases/${SHA_H}/UNHEALTHY"
+
+echo
+echo "Deployment harness results: ${PASS} passed, ${FAIL} failed."
+if [ "$FAIL" -ne 0 ]; then exit 1; fi

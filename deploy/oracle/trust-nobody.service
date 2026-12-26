@@ -10,7 +10,7 @@ StartLimitBurst=5
 Type=simple
 User=trustnobody
 Group=trustnobody
-WorkingDirectory=/opt/trust-nobody
+WorkingDirectory=/opt/trust-nobody/current
 EnvironmentFile=/etc/trust-nobody.env
 ExecStart=/usr/bin/node --import tsx src/server/index.ts
 Restart=on-failure
@@ -45,7 +45,7 @@ AmbientCapabilities=
 UMask=0077
 LimitNOFILE=4096
 TasksMax=128
-# The service only reads the source tree. PostgreSQL holds all data.
+# The service only reads the active release. PostgreSQL holds all data.
 ReadOnlyPaths=/opt/trust-nobody
 
 [Install]

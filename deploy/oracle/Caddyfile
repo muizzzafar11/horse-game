@@ -1,6 +1,7 @@
 # TRUST NOBODY reverse proxy (Caddy v2, automatic HTTPS).
 # Caddy proxies HTTPS and Socket.IO (WebSocket upgrades) to the backend on
 # 127.0.0.1:8787. The backend never listens on a public interface.
+# Internal deployment-control paths are never proxied to the public internet.
 __DOMAIN__ {
 	encode zstd gzip
 	header {
@@ -9,6 +10,8 @@ __DOMAIN__ {
 		X-Content-Type-Options "nosniff"
 		Referrer-Policy "strict-origin-when-cross-origin"
 	}
+	@internal path /api/internal/*
+	respond @internal 404
 	reverse_proxy 127.0.0.1:8787 {
 		flush_interval -1
 	}

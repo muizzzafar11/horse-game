@@ -1,0 +1,12 @@
+[Unit]
+Description=Check for approved TRUST NOBODY production releases
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=__AUTO_DEPLOY_INTERVAL__
+Unit=trust-nobody-autodeploy.service
+AccuracySec=30s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

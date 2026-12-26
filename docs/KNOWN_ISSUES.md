@@ -8,10 +8,11 @@ play. Items marked *not verified* must be checked before a public launch.
 | Item | Status | What to do |
 |------|--------|------------|
 | Docker image build and `docker compose up` | Not run. No Docker daemon was available on the build machine. | Run `docker compose up --build` on a host with Docker and open `http://localhost:8787`. |
-| Cloud deployment (Oracle Cloud VM + Cloudflare Pages + Supabase) | Not run from the build machine (it has no cloud accounts or VM). The Ubuntu and hardened Oracle Linux 9 scripts (`deploy/oracle/setup-ol9.sh`, `update-ol9.sh`) are included; the PostgreSQL adapter, verified TLS with a private CA and the PostgreSQL store are tested against local PostgreSQL 17. | Follow README "Cloud setup" or `docs/DEPLOY_ORACLE_OL9.md`, open `https://<domain>/api/health`, play one match on two devices, check `journalctl -u trust-nobody`. |
-| Oracle Linux 9.9 deployment automation | Not executed on an Oracle Linux 9 host. ShellCheck and syntax checks pass locally, but `systemd-analyze verify`, SELinux/firewalld branches, Caddy reload and a real Supabase pooler with its downloaded CA were not run. | Run `sudo bash deploy/oracle/setup-ol9.sh` on the VM and watch each step; keep a console session open and review the backup/rollback output. |
+| Cloud deployment (Oracle Cloud VM + Cloudflare Pages + Supabase) | Not run from the build machine (it has no cloud accounts or VM). Setup, release, rollback, status and auto-deploy scripts are included; the PostgreSQL adapter, verified TLS with a private CA, the PostgreSQL store and the drain endpoints are tested locally. | Follow `docs/DEPLOY_ORACLE_OL9.md`, open `https://<domain>/api/health`, play one match on two devices, check `journalctl -u trust-nobody`. |
+| Oracle Linux 9.9 deployment automation | Not executed on an Oracle Linux 9 host. Bash syntax, ShellCheck and the local release harness pass; the real legacy-checkout migration, systemd unit/timer verification, SELinux/firewalld branches, Caddy reload, systemd limits and a real Supabase pooler with its downloaded CA were not run. | Follow the initial deployment commands in `docs/DEPLOY_ORACLE_OL9.md`; watch migration, unit validation and health output; keep a console session open. |
+| Pull-based auto-deploy and release workflow | Selection, failed-tag blocking, rollback protection, explicit retry, lock contention and retention are verified by the local harness with stubbed npm/curl/systemctl and real Git; the systemd timer and `.github/workflows/release.yml` (environment approval, tag push, optional Cloudflare deploy hook) were not executed on OL9 or GitHub. | Configure the `production` environment reviewers, protect `release-*` tags, run CI and one Release workflow, and watch the timer's first checks with `status-ol9.sh` and `journalctl -u trust-nobody-autodeploy`. |
 | Supabase verified TLS (`DATABASE_SSL=verify` + `DATABASE_SSL_CA`) | Verified locally with a self-signed private CA (correct CA accepted, wrong/missing CA rejected), not against a live Supabase project. Supabase's CA file must be downloaded manually from the dashboard. | Download `prod-ca-2021.crt` from Database Settings → SSL Configuration, install it as `/etc/trust-nobody-ca.crt`, and confirm the backend health check after setup. |
-| GitHub Actions workflow | Not run on GitHub. The same commands pass locally. | Push to a branch and check the CI run. |
+| GitHub Actions CI and Release workflows | Not run on GitHub. The same CI commands pass locally (Node 22). The Release workflow uses the GitHub API, `production` environment approvals and tag push permissions that can only be exercised on GitHub. | Push to `trust-nobody`, confirm CI is green, configure environment reviewers and run the Release workflow once. |
 | Independent human playtest | Not done. All playtests used automated browser players and Playwright. | Run a session with 5 to 10 people. Focus on pacing, chat tone and the finale. |
 | Screen reader and automated accessibility audit | Not done. Semantic HTML, ARIA labels, focus rings, colour + text + icon outcomes and reduced motion are implemented. | Run VoiceOver or NVDA and one axe scan on Home, Game Room and Results. |
 | Real mobile devices and Safari / Firefox | Not tested. Layout was checked in Chromium at 320 to 1920 wide. | Test on iOS Safari and Android Chrome, including share-card download and audio. |
@@ -22,6 +23,11 @@ play. Items marked *not verified* must be checked before a public launch.
 - **One server instance, in-memory rooms.** Persistence has two adapters: SQLite (local/tests) and
   PostgreSQL (Supabase, cloud setup). Redis is not used, so several server instances cannot share
   rooms. Several instances would need sticky sessions or the Socket.IO Redis adapter.
+- **Deployments are not zero-downtime.** Draining stops new matches and lets active matches finish
+  within `DRAIN_TIMEOUT_SECONDS` (default 180 s). Restarts always lose in-memory rooms, lobbies,
+  chat, quick-play queue and rate-limit state. Matches still running at timeout (or during a crash)
+  are interrupted and disconnected players return to the home/lobby flow after reconnect; an old
+  match cannot be resumed.
 - **In-process rate limits and login lockout.** They reset on restart and are not shared across
   instances.
 - **No password reset, e-mail or account recovery.** Accounts are optional username + password
@@ -108,5 +114,12 @@ play. Items marked *not verified* must be checked before a public launch.
 - The production server reads the built `dist/` file list at start. Restart it after every
   `npm run build` in single-server mode. In the Oracle Cloud split setup, Cloudflare Pages serves
   the built site and the Oracle server only answers `/api` and Socket.IO.
+- Node.js 22.12 or newer is required (`@fastify/static` 11 uses `require(esm)`); CI and the Oracle
+  VM use Node.js 22. The local macOS Node 20.6.1 cannot run the upgraded server; use Node 22 for
+  local tests/builds. `npm audit` reports 0 vulnerabilities for production and development.
+- On Oracle Linux 9 the layout is `/opt/trust-nobody/repository` plus `releases/`, `current`,
+  `previous`, `shared/`; use `/opt/trust-nobody/repository/deploy/oracle/` for `setup-ol9.sh`,
+  `release-ol9.sh`, `update-ol9.sh`, `rollback-ol9.sh` and `status-ol9.sh` after migration.
+  `ROOM_MAX=50` and the app/deployment cgroup limits are an untested baseline for the 945 MiB VM.
 - On the build machine, port `8787` was used for the local production server and `8790` for E2E.
   Both are configurable.

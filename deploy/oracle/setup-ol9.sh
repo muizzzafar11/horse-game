@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # TRUST NOBODY - hardened setup for Oracle Linux 9 (Oracle Cloud Always Free AMD).
 #
-# Run on the VM as root from the repository root:
+# Run on the VM as root from the repository:
 #   sudo bash deploy/oracle/setup-ol9.sh
+# For an existing /opt/trust-nobody checkout, run it from that checkout:
+#   sudo bash /opt/trust-nobody/deploy/oracle/setup-ol9.sh
 #
 # Optional values (environment variables) skip the corresponding questions:
 #   TN_DATABASE_URL      Supabase Session pooler URL (asked with hidden input if missing)
@@ -16,16 +18,23 @@
 # What it does:
 #   - keeps SELinux enforcing and firewalld running (never disables them)
 #   - installs missing tools and Node.js 22 with dnf only when needed
-#   - copies the app to /opt/trust-nobody when run from another directory
-#   - keeps source code owned by the deployment account (for example opc) and
-#     read-only for the trustnobody service account
+#   - migrates a legacy /opt/trust-nobody git checkout, including .git and
+#     uncommitted changes, into /opt/trust-nobody/repository and keeps a full
+#     safety copy under /opt/trust-nobody/shared/legacy-checkout-*
+#   - uses versioned, isolated releases in /opt/trust-nobody/releases/<sha>
+#     with atomic current/previous symlinks; runtime files are read-only for
+#     the trustnobody service account
+#   - keeps source code owned by the deployment account (for example opc)
 #   - installs production dependencies with npm ci --omit=dev as the deployment
 #     user (never as root), retrying with C/C++ build tools only if native
 #     better-sqlite3 compilation is needed
-#   - writes /etc/trust-nobody.env (root:root, mode 600) with verified TLS
-#   - installs a hardened systemd unit and memory/CPU drop-in tuned for a 1 GB VM
+#   - writes /etc/trust-nobody.env (root:root, mode 600) with verified TLS and
+#     an internal DEPLOY_TOKEN for deployment draining
+#   - installs a hardened systemd unit, tuned resource limits, the pull-based
+#     auto-deploy service and timer, and a root-controlled config file
 #   - backs up, validates and only then replaces Caddy or systemd files
-#   - checks the local backend, public HTTPS endpoint, CORS and secret exposure
+#   - checks the local backend, public HTTPS endpoint, CORS, drain endpoint
+#     protection and secret exposure
 #
 # It does NOT: disable SELinux, disable firewalld, open SSH, open port 8787,
 # run npm as root, run destructive database commands, or overwrite a working
@@ -33,30 +42,51 @@
 set -Eeuo pipefail
 umask 022
 
-APP_DIR="${TN_APP_DIR:-/opt/trust-nobody}"
-ENV_FILE="${TN_ENV_FILE:-/etc/trust-nobody.env}"
-CA_FILE="${TN_CA_FILE:-/etc/trust-nobody-ca.crt}"
-SERVICE="trust-nobody"
-SERVICE_FILE="/etc/systemd/system/${SERVICE}.service"
-DROPIN_DIR="/etc/systemd/system/${SERVICE}.service.d"
+SCRIPT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ "${TN_SETUP_STABLE:-0}" != "1" ]; then
+  # Copy the setup bundle to a temporary directory first. During layout
+  # migration the old checkout is moved, and a running script must not depend
+  # on files that are being moved.
+  STABLE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/tn-setup.XXXXXX")"
+  cp "$SCRIPT_SRC/setup-ol9.sh" "$STABLE_DIR/setup-ol9.sh"
+  cp "$SCRIPT_SRC"/*.sh "$STABLE_DIR"/ 2>/dev/null || true
+  cp "$SCRIPT_SRC/trust-nobody.service" "$SCRIPT_SRC/trust-nobody-autodeploy.service" \
+     "$SCRIPT_SRC/trust-nobody-autodeploy.timer" "$SCRIPT_SRC/Caddyfile" "$STABLE_DIR"/ 2>/dev/null || true
+  set +e
+  TN_SETUP_STABLE=1 TN_SETUP_DIR="$STABLE_DIR" bash "$STABLE_DIR/setup-ol9.sh" "$@"
+  RC=$?
+  set -e
+  rm -rf "$STABLE_DIR"
+  exit "$RC"
+fi
+
+SCRIPT_DIR="${TN_SETUP_DIR:-$SCRIPT_SRC}"
+# shellcheck source=deploy/oracle/common-ol9.sh
+source "$SCRIPT_DIR/common-ol9.sh"
+
+SERVICE_FILE="${SYSTEMD_DIR}/${SERVICE}.service"
+DROPIN_DIR="${SYSTEMD_DIR}/${SERVICE}.service.d"
 DROPIN_FILE="${DROPIN_DIR}/10-limits.conf"
-CADDYFILE="/etc/caddy/Caddyfile"
+AUTO_SERVICE_NAME="trust-nobody-autodeploy.service"
+AUTO_TIMER_NAME="trust-nobody-autodeploy.timer"
+AUTO_SERVICE_FILE="${SYSTEMD_DIR}/${AUTO_SERVICE_NAME}"
+AUTO_TIMER_FILE="${SYSTEMD_DIR}/${AUTO_TIMER_NAME}"
 BACKUP_ROOT="/var/backups/trust-nobody"
-DEPS_STAMP="/var/lib/trust-nobody/deps.sha256"
+DEPLOY_USER="${DEPLOY_USER:-${TN_DEPLOY_USER:-}}"
 GAME_PORT=8787
 GAME_HOST=127.0.0.1
-DEPLOY_USER="${TN_DEPLOY_USER:-}"
-
-log() { printf '\n==> %s\n' "$*"; }
-warn() { printf 'WARNING: %s\n' "$*" >&2; }
-die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+DOMAIN=""
 
 [ "$(id -u)" -eq 0 ] || die "Run this script with sudo: sudo bash deploy/oracle/setup-ol9.sh"
+TMP_DIR="$(mktemp -d)"
+cleanup() { rm -rf "$TMP_DIR"; release_lock; }
+trap cleanup EXIT
+acquire_lock
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
-[ -f "$REPO_DIR/package.json" ] && [ -f "$SCRIPT_DIR/trust-nobody.service" ] && [ -f "$SCRIPT_DIR/Caddyfile" ] \
-  || die "Run this script from the Trust Nobody repository: deploy/oracle/setup-ol9.sh"
+if [ ! -f "$SCRIPT_DIR/setup-ol9.sh" ] || [ ! -f "$SCRIPT_DIR/trust-nobody.service" ] \
+   || [ ! -f "$SCRIPT_DIR/Caddyfile" ] || [ ! -f "$SCRIPT_DIR/common-ol9.sh" ]; then
+  die "Setup bundle is incomplete (missing setup-ol9.sh, common-ol9.sh, trust-nobody.service or Caddyfile)."
+fi
 
 [ -r /etc/os-release ] || die "/etc/os-release not found"
 # shellcheck disable=SC1091
@@ -66,29 +96,7 @@ if [ "${ID:-}" != "ol" ] || { [ "${VERSION_ID:-}" != "9" ] && [[ "${VERSION_ID:-
 fi
 command -v dnf >/dev/null 2>&1 || die "dnf not found. This script is for Oracle Linux 9."
 
-TMP_DIR="$(mktemp -d)"
-cleanup() { rm -rf "$TMP_DIR"; }
-trap cleanup EXIT
-exec 9>/run/lock/trust-nobody-deploy.lock || die "Cannot open the deployment lock file."
-flock -n 9 || die "Another setup or update is running."
-
 # ---------- helpers ----------
-trim() {
-  local v="$1"
-  v="${v//$'\r'/}"
-  v="${v#"${v%%[![:space:]]*}"}"
-  v="${v%"${v##*[![:space:]]}"}"
-  printf '%s' "$v"
-}
-
-env_get() {
-  local key="$1" file="$2" line=""
-  [ -f "$file" ] || return 0
-  line="$(grep -E "^${key}=" "$file" | tail -n 1 || true)"
-  [ -n "$line" ] || return 0
-  printf '%s' "${line#*=}"
-}
-
 BACKUP_DIR=""
 backup_file() {
   local src="$1" name="$2"
@@ -112,60 +120,6 @@ ask_default() {
   printf '%s' "$ans"
 }
 
-detect_caddy_domain() {
-  [ -f "$1" ] || return 1
-  awk '
-    /^[[:space:]]*#/ { next }
-    /^[[:space:]]*$/ { next }
-    in_global == 1 { if ($0 ~ /^[[:space:]]*\}/) in_global = 0; next }
-    /^[[:space:]]*\{/ { in_global = 1; next }
-    /^[[:space:]]/ { next }
-    {
-      line = $0
-      sub(/[[:space:]]*\{.*/, "", line)
-      gsub(/[[:space:]]+$/, "", line)
-      if (line ~ /^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$/) { print line; exit }
-    }
-  ' "$1"
-}
-
-as_deploy() {
-  runuser -u "$DEPLOY_USER" -- env HOME="$DEPLOY_HOME" PATH="/usr/local/bin:/usr/bin:/usr/sbin:/bin" USER="$DEPLOY_USER" LOGNAME="$DEPLOY_USER" "$@"
-}
-
-wait_for_local_health() {
-  for _ in $(seq 1 45); do
-    if curl -fsS --max-time 3 "http://127.0.0.1:${GAME_PORT}/api/health" >/dev/null 2>&1; then return 0; fi
-    sleep 1
-  done
-  return 1
-}
-
-wait_for_https_health() {
-  for _ in $(seq 1 20); do
-    if curl -fsS --max-time 6 "https://${DOMAIN}/api/health" >/dev/null 2>&1; then return 0; fi
-    sleep 2
-  done
-  return 1
-}
-
-install_build_tools_if_missing() {
-  local missing=() spec c pkg
-  for spec in "gcc:gcc" "g++:gcc-c++" "make:make" "python3:python3"; do
-    c="${spec%%:*}"
-    pkg="${spec#*:}"
-    command -v "$c" >/dev/null 2>&1 || missing+=("$pkg")
-  done
-  [ "${#missing[@]}" -gt 0 ] || return 1
-  log "Installing native build tools for better-sqlite3: ${missing[*]}"
-  dnf install -y "${missing[@]}"
-  return 0
-}
-
-deps_stamp_value() {
-  sha256sum "$APP_DIR/package.json" "$APP_DIR/package-lock.json" | sha256sum | awk '{print $1}'
-}
-
 # ---------- inputs (existing values are reused on rerun) ----------
 EXISTING_DB_URL="$(env_get DATABASE_URL "$ENV_FILE")"
 EXISTING_PUBLIC_URL="$(env_get PUBLIC_URL "$ENV_FILE")"
@@ -173,6 +127,7 @@ EXISTING_ORIGINS="$(env_get ALLOWED_ORIGINS "$ENV_FILE")"
 EXISTING_ROOM_MAX="$(env_get ROOM_MAX "$ENV_FILE")"
 EXISTING_SSL="$(env_get DATABASE_SSL "$ENV_FILE")"
 EXISTING_SSL_CA="$(env_get DATABASE_SSL_CA "$ENV_FILE")"
+EXISTING_DEPLOY_TOKEN="$(env_get DEPLOY_TOKEN "$ENV_FILE")"
 EXISTING_DOMAIN="$(detect_caddy_domain "$CADDYFILE" || true)"
 
 DATABASE_URL="${TN_DATABASE_URL:-$EXISTING_DB_URL}"
@@ -299,35 +254,42 @@ fi
 
 # ---------- packages and Node.js ----------
 MISSING_PKGS=()
-for cmd in git rsync curl; do
+for cmd in git rsync curl tar; do
   command -v "$cmd" >/dev/null 2>&1 || MISSING_PKGS+=("$cmd")
 done
 if [ "${#MISSING_PKGS[@]}" -gt 0 ]; then
   log "Installing missing packages with dnf: ${MISSING_PKGS[*]}"
   dnf install -y "${MISSING_PKGS[@]}"
 else
-  log "Required tools already installed: git, rsync, curl"
+  log "Required tools already installed: git, rsync, curl, tar"
 fi
 
 NODE_BIN=""
+NODE_OK=0
 if command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1; then
-  NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
-  if [ "$NODE_MAJOR" -ge 20 ]; then
-    NODE_BIN="$(command -v node)"
+  NODE_BIN="$(command -v node)"
+  NODE_OK="$(node -e "const [a,b]=process.versions.node.split('.').map(Number); process.stdout.write((a>22 || (a===22 && b>=12)) ? '1' : '0')" 2>/dev/null || echo 0)"
+  if [ "$NODE_OK" = "1" ]; then
     log "Node.js $(node -v) and npm $(npm -v) already installed"
+  else
+    warn "Existing Node.js $(node -v) is older than 22.12; @fastify/static 11 needs Node.js 22.12 or newer. It will be upgraded."
   fi
 fi
-if [ -z "$NODE_BIN" ]; then
+if [ "$NODE_OK" != "1" ]; then
   log "Installing Node.js 22 from NodeSource"
   curl -fsSL https://rpm.nodesource.com/setup_22.x -o "$TMP_DIR/nodesource_setup.sh" || die "Cannot download the NodeSource setup script."
   bash "$TMP_DIR/nodesource_setup.sh"
   dnf install -y nodejs
   NODE_BIN="$(command -v node)" || die "Node.js installation failed."
-  NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
-  [ "$NODE_MAJOR" -ge 22 ] || die "Node.js 22 or newer is required (found $(node -v))."
+  NODE_OK="$(node -e "const [a,b]=process.versions.node.split('.').map(Number); process.stdout.write((a>22 || (a===22 && b>=12)) ? '1' : '0')")"
+  [ "$NODE_OK" = "1" ] || die "Node.js 22.12 or newer is required (found $(node -v))."
 fi
 [ -x "$NODE_BIN" ] || die "Node.js binary not found."
+NODE_CMD="$NODE_BIN"
 log "Using Node.js $(node -v) at $NODE_BIN"
+if [[ "$(node -v)" != v22.* ]]; then
+  warn "Production is validated with Node.js 22.x (this script installs 22.x when missing). Found $(node -v)."
+fi
 
 # ---------- service account and deployment account ----------
 NOLOGIN="$(command -v nologin || echo /sbin/nologin)"
@@ -345,14 +307,19 @@ else
   useradd --system --no-create-home --home-dir /var/lib/trust-nobody --shell "$NOLOGIN" --user-group trustnobody
 fi
 
-if [ -z "${DEPLOY_USER:-}" ] && [ -d "$APP_DIR" ]; then
-  DEPLOY_USER="$(stat -c '%U' "$APP_DIR")"
+if [ -z "${DEPLOY_USER:-}" ]; then
+  if [ -d "$REPO_DIR/.git" ]; then
+    DEPLOY_USER="$(file_owner "$REPO_DIR")"
+  elif [ -d "$APP_ROOT" ]; then
+    owner="$(file_owner "$APP_ROOT")"
+    [ "$owner" = "root" ] || DEPLOY_USER="$owner"
+  fi
 fi
 if [ -z "${DEPLOY_USER:-}" ] || [ "$DEPLOY_USER" = "root" ]; then
   if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
     DEPLOY_USER="$SUDO_USER"
   else
-    die "Set TN_DEPLOY_USER to the non-root account that owns $APP_DIR (for example opc)."
+    die "Set TN_DEPLOY_USER to the non-root account that owns $APP_ROOT (for example opc)."
   fi
 fi
 id -u "$DEPLOY_USER" >/dev/null 2>&1 || die "Deployment user '${DEPLOY_USER}' does not exist."
@@ -362,74 +329,134 @@ DEPLOY_HOME="$(getent passwd "$DEPLOY_USER" | cut -d: -f6)"
 [ -n "$DEPLOY_HOME" ] || DEPLOY_HOME="/home/${DEPLOY_USER}"
 log "Deployment account: ${DEPLOY_USER}:${DEPLOY_GROUP}; runtime account: trustnobody"
 
-# ---------- application files ----------
-if [ -d "$APP_DIR" ] && [ "$(cd "$APP_DIR" && pwd -P)" = "$(cd "$REPO_DIR" && pwd -P)" ]; then
-  log "Repository is already at $APP_DIR"
+# ---------- layout migration ----------
+migrate_legacy_layout() {
+  local ts backup new_repo entry base
+  if [ -d "$REPO_DIR/.git" ]; then
+    mkdir -p "$RELEASES_DIR" "$SHARED_DIR" "$STATE_DIR"
+    chown root:root "$RELEASES_DIR" "$SHARED_DIR" "$STATE_DIR" 2>/dev/null || true
+    chmod 755 "$RELEASES_DIR" "$SHARED_DIR" 2>/dev/null || true
+    log "Release layout already present: repository at $REPO_DIR"
+    return 0
+  fi
+  if [ ! -d "$APP_ROOT/.git" ]; then
+    die "No git repository found at $REPO_DIR (or legacy $APP_ROOT). As ${DEPLOY_USER}, clone https://github.com/muizzzafar11/trust-nobody into $REPO_DIR, then rerun setup."
+  fi
+  log "Migrating the existing checkout at $APP_ROOT into the release layout"
+  if systemctl is-active --quiet "$SERVICE" 2>/dev/null; then
+    log "Stopping ${SERVICE} for the one-time directory migration"
+    systemctl stop "$SERVICE" || warn "Could not stop ${SERVICE}; continuing carefully."
+  fi
+  mkdir -p "$RELEASES_DIR" "$SHARED_DIR" "$STATE_DIR"
+  ts="$(date -u +%Y%m%dT%H%M%SZ)"
+  new_repo="${APP_ROOT}/repository.migrating.$$"
+  rm -rf "$new_repo"
+  mkdir -p "$new_repo"
+  if [ -d "$APP_ROOT/data" ]; then
+    log "Preserving legacy data directory in $SHARED_DIR/legacy-data"
+    rm -rf "$SHARED_DIR/legacy-data"
+    cp -a "$APP_ROOT/data" "$SHARED_DIR/legacy-data"
+  fi
+  if [ -f "$APP_ROOT/.env" ]; then
+    log "Preserving legacy .env file in $SHARED_DIR/legacy.env (root-only)"
+    install -m 600 -o root -g root "$APP_ROOT/.env" "$SHARED_DIR/legacy.env"
+  fi
+  # Copy git metadata and every tracked/untracked/uncommitted source file,
+  # excluding only disposable build/runtime entries and the new layout names.
+  if ! "$RSYNC_CMD" -a \
+    --exclude 'repository' --exclude 'repository.migrating.*' --exclude 'releases' \
+    --exclude 'shared' --exclude 'current' --exclude 'previous' \
+    --exclude 'node_modules' --exclude 'dist' --exclude 'test-results' \
+    --exclude 'playwright-report' --exclude 'data' --exclude '.env' --exclude 'coverage' \
+    "$APP_ROOT"/ "$new_repo"/; then
+    rm -rf "$new_repo"
+    die "Migration copy failed. The original checkout was not changed."
+  fi
+  if [ ! -d "$new_repo/.git" ]; then
+    rm -rf "$new_repo"
+    die "Migration copy is missing .git. The original checkout was not changed."
+  fi
+  mv "$new_repo" "$REPO_DIR"
+  # Move all original top-level entries (including the old .git and node_modules)
+  # into a safety backup. Nothing in the old checkout is deleted.
+  backup="$SHARED_DIR/legacy-checkout-$ts"
+  mkdir -p "$backup"
+  while IFS= read -r -d '' entry; do
+    base="$(basename "$entry")"
+    case "$base" in
+      repository|releases|shared|current|previous|repository.migrating.*) continue ;;
+    esac
+    mv "$entry" "$backup/"
+  done < <(find "$APP_ROOT" -mindepth 1 -maxdepth 1 -print0)
+  chown root:root "$APP_ROOT" "$RELEASES_DIR" "$SHARED_DIR" "$STATE_DIR"
+  chmod 755 "$APP_ROOT" "$RELEASES_DIR" "$SHARED_DIR"
+  chown -R "${DEPLOY_USER}:${DEPLOY_GROUP}" "$REPO_DIR"
+  chmod -R u+rwX,go+rX,go-w "$REPO_DIR"
+  chown root:root "$backup"
+  chmod 700 "$backup"
+  if [ -f "$SHARED_DIR/legacy.env" ]; then
+    chown root:root "$SHARED_DIR/legacy.env"
+    chmod 600 "$SHARED_DIR/legacy.env"
+  fi
+  log "Legacy checkout backup kept at $backup"
+  if repo_is_shallow; then
+    log "Fetching full git history so release ancestry checks work"
+    as_deploy env GIT_TERMINAL_PROMPT=0 "$GIT_CMD" -C "$REPO_DIR" fetch --unshallow origin \
+      || warn "Could not unshallow the repository. Auto-deploy needs full history; run git fetch --unshallow as ${DEPLOY_USER}."
+  fi
+  log "Migration complete. Uncommitted changes were preserved in $REPO_DIR."
+  return 0
+}
+
+migrate_legacy_layout
+
+# Normalize top-level layout ownership without changing repository contents.
+chown root:root "$APP_ROOT" "$RELEASES_DIR" "$SHARED_DIR" "$STATE_DIR" 2>/dev/null || true
+chmod 755 "$APP_ROOT" "$RELEASES_DIR" "$SHARED_DIR" 2>/dev/null || true
+chown -R "${DEPLOY_USER}:${DEPLOY_GROUP}" "$REPO_DIR"
+chmod -R u+rwX,go+rX,go-w "$REPO_DIR"
+if [ ! -f "$REPO_DIR/package.json" ] || [ ! -f "$REPO_DIR/package-lock.json" ]; then
+  die "package.json or package-lock.json is missing in $REPO_DIR."
+fi
+if [ -f "$APP_ROOT/.env" ]; then
+  warn "$APP_ROOT/.env exists outside the repository layout. Move production secrets into $ENV_FILE and remove the old copy."
+fi
+if [ -f "$SHARED_DIR/legacy.env" ]; then
+  warn "Legacy .env is preserved at $SHARED_DIR/legacy.env (root-only). Review and remove it after migrating any needed settings; production uses $ENV_FILE."
+fi
+DIRTY_STATUS="$(as_deploy "$GIT_CMD" -C "$REPO_DIR" status --porcelain 2>/dev/null | head -n 20 || true)"
+if [ -n "$DIRTY_STATUS" ]; then
+  warn "The repository has uncommitted changes. They are preserved but are NOT deployed: releases are built from committed commits only. Commit and push them, then deploy."
+  printf '%s\n' "$DIRTY_STATUS" >&2
+fi
+log "Release repository: $REPO_DIR (owner ${DEPLOY_USER}, runtime account trustnobody has read-only access)"
+
+# ---------- internal deploy token ----------
+if [ -n "$EXISTING_DEPLOY_TOKEN" ]; then
+  DEPLOY_TOKEN="$EXISTING_DEPLOY_TOKEN"
 else
-  log "Copying application files to $APP_DIR"
-  install -d -m 755 -o "$DEPLOY_USER" -g "$DEPLOY_GROUP" "$APP_DIR"
-  rsync -a --delete --chown="${DEPLOY_USER}:${DEPLOY_GROUP}" \
-    --exclude node_modules --exclude .git --exclude data --exclude dist --exclude .env \
-    --exclude .freebuff --exclude .cloud-attachments --exclude '*.db' --exclude '*.db-*' \
-    "$REPO_DIR"/ "$APP_DIR"/
+  DEPLOY_TOKEN="$("$NODE_BIN" -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))")"
 fi
-[ -f "$APP_DIR/package.json" ] && [ -f "$APP_DIR/package-lock.json" ] || die "package.json or package-lock.json is missing in $APP_DIR."
+[[ "$DEPLOY_TOKEN" =~ ^[A-Za-z0-9_-]{32,}$ ]] || die "DEPLOY_TOKEN in $ENV_FILE is invalid: it must be at least 32 characters of A-Z, a-z, 0-9, _ or -. Remove the line and rerun setup to generate a new token."
 
-log "Setting source ownership (${DEPLOY_USER}) and read-only permissions for trustnobody"
-chown -R "$DEPLOY_USER:$DEPLOY_GROUP" "$APP_DIR"
-chmod -R u+rwX,go+rX,go-w "$APP_DIR"
-if [ -e "$APP_DIR/.env" ]; then
-  chmod 600 "$APP_DIR/.env"
-  warn "$APP_DIR/.env exists. Keep production secrets in $ENV_FILE, not in the application directory."
-fi
-if find "$APP_DIR" -xdev -type f -name '*.db' -print -quit | grep -q .; then
-  warn "SQLite database file(s) found in $APP_DIR. Production uses PostgreSQL; do not serve or commit database files."
-fi
-cd "$APP_DIR" || die "Cannot enter $APP_DIR"
-
-# ---------- dependencies (never as root) ----------
-if ! PKG_JSON="$APP_DIR/package.json" node -e "const p=require(process.env.PKG_JSON); process.exit(p.dependencies && p.dependencies.tsx ? 0 : 1)"; then
-  die "package.json must list tsx in dependencies: the service starts with 'node --import tsx' and npm ci --omit=dev must install it."
-fi
-
-NEED_RESTART=0
-ENV_CHANGED=0
-UNIT_CHANGED=0
-DROPIN_CHANGED=0
-DEPS_CHANGED=0
-
-DEP_STAMP_NOW="$(deps_stamp_value)"
-if [ ! -f "$DEPS_STAMP" ] || [ "$(cat "$DEPS_STAMP" 2>/dev/null || true)" != "$DEP_STAMP_NOW" ] \
-   || [ ! -d "$APP_DIR/node_modules/tsx" ] || [ ! -f "$APP_DIR/node_modules/.package-lock.json" ]; then
-  log "Installing production dependencies as ${DEPLOY_USER}: npm ci --omit=dev"
-  DEPS_OK=0
-  RETRIED=0
-  while [ "$DEPS_OK" -eq 0 ]; do
-    if as_deploy env NODE_OPTIONS="--max-old-space-size=512" NPM_CONFIG_UPDATE_NOTIFIER=false \
-         npm ci --omit=dev --no-audit --no-fund --prefer-offline; then
-      DEPS_OK=1
-      break
-    fi
-    if [ "$RETRIED" -eq 0 ] && install_build_tools_if_missing; then
-      RETRIED=1
-      continue
-    fi
-    die "npm ci failed. Check the output above, network access and the Node.js version."
-  done
-  [ -d "$APP_DIR/node_modules/tsx" ] || die "tsx is missing after npm ci --omit=dev."
-  as_deploy env NODE_OPTIONS="--max-old-space-size=256" node --import tsx -e "console.log('tsx runtime OK')" >/dev/null \
-    || die "Node.js could not load tsx. Check the npm ci output."
-  install -d -m 755 -o root -g root "$(dirname "$DEPS_STAMP")"
-  printf '%s\n' "$DEP_STAMP_NOW" > "$TMP_DIR/deps.sha256"
-  install -m 644 -o root -g root "$TMP_DIR/deps.sha256" "$DEPS_STAMP"
-  DEPS_CHANGED=1
+# ---------- initial release (isolated directory) ----------
+log "Preparing the active release"
+CURRENT_NOW="$(current_sha || true)"
+INITIAL_ACTIVATION=0
+if [ -n "$CURRENT_NOW" ] && release_ready "$CURRENT_NOW"; then
+  log "Active release already prepared: $CURRENT_NOW"
 else
-  log "Dependencies are unchanged (lockfile stamp matches); skipping npm ci"
+  HEAD_SHA="$(as_deploy "$GIT_CMD" -C "$REPO_DIR" rev-parse HEAD)" || die "Cannot read HEAD commit in $REPO_DIR."
+  if ! build_release "$HEAD_SHA"; then
+    die "Initial release build failed. The running service was not changed."
+  fi
+  set_symlink "$CURRENT_LINK" "$HEAD_SHA" || die "Could not create the current release symlink."
+  record_history "initial" "$HEAD_SHA" "$(tag_for_sha "$HEAD_SHA" || echo -)" "setup"
+  state_set LAST_OK_SHA "$HEAD_SHA"
+  state_set LAST_OK_TAG "$(tag_for_sha "$HEAD_SHA" || true)"
+  INITIAL_ACTIVATION=1
+  log "Activated initial release $HEAD_SHA"
 fi
-
-# The static website is built by Cloudflare Pages. Do not run vite build on the
-# 1 GB VM: it needs devDependencies and extra memory and the server does not
-# serve the client in this split hosting setup.
 
 # ---------- environment file ----------
 {
@@ -444,82 +471,109 @@ fi
   printf 'ANALYTICS_ENABLED=true\n'
   printf 'ROOM_MAX=%s\n' "$ROOM_MAX"
   printf 'FAST_MATCHES=false\n'
+  printf 'DEPLOY_TOKEN=%s\n' "$DEPLOY_TOKEN"
 } > "$TMP_DIR/trust-nobody.env"
 chmod 600 "$TMP_DIR/trust-nobody.env"
 
+ENV_CHANGED=0
 if [ -f "$ENV_FILE" ] && cmp -s "$TMP_DIR/trust-nobody.env" "$ENV_FILE" && [ "$(stat -c '%a %U %G' "$ENV_FILE")" = "600 root root" ]; then
   log "Environment file unchanged: $ENV_FILE"
 else
   backup_file "$ENV_FILE" "trust-nobody.env"
   install -m 600 -o root -g root "$TMP_DIR/trust-nobody.env" "$ENV_FILE"
   ENV_CHANGED=1
-  log "Environment file written: $ENV_FILE (root:root, mode 600)"
+  log "Environment file written: $ENV_FILE (root:root, mode 600, DEPLOY_TOKEN set)"
 fi
 [ "$(stat -c '%a %U %G' "$ENV_FILE")" = "600 root root" ] || die "$ENV_FILE must be owned by root:root with mode 600 (is: $(stat -c '%a %U %G' "$ENV_FILE"))."
 
-# ---------- systemd unit and resource limits ----------
+# ---------- systemd unit, limits, auto-deploy units and config ----------
 sed "s|^ExecStart=/usr/bin/node |ExecStart=${NODE_BIN} |" "$SCRIPT_DIR/trust-nobody.service" > "$TMP_DIR/trust-nobody.service"
 grep -q "^ExecStart=${NODE_BIN} " "$TMP_DIR/trust-nobody.service" || die "Could not render the systemd unit ExecStart line."
+grep -q "^WorkingDirectory=${APP_ROOT}/current$" "$TMP_DIR/trust-nobody.service" || die "The systemd unit must use WorkingDirectory=${APP_ROOT}/current."
 
-MEM_KB="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)"
-MEM_MB="$(( ${MEM_KB:-0} / 1024 ))"
-[ "$MEM_MB" -ge 256 ] || MEM_MB=1024
-MEM_HIGH="$(( MEM_MB * 50 / 100 ))"
-MEM_MAX="$(( MEM_MB * 70 / 100 ))"
-[ "$MEM_HIGH" -ge 256 ] || MEM_HIGH=256
-[ "$MEM_MAX" -ge 512 ] || MEM_MAX=512
-[ "$MEM_MAX" -gt "$MEM_HIGH" ] || MEM_MAX="$(( MEM_HIGH + 128 ))"
-cat > "$TMP_DIR/10-limits.conf" <<EOF
+cat > "$TMP_DIR/10-limits.conf" <<'EOF'
 [Service]
-# Limits for a ${MEM_MB} MiB RAM host. Raise them if you increase ROOM_MAX a lot.
-MemoryHigh=${MEM_HIGH}M
-MemoryMax=${MEM_MAX}M
-MemorySwapMax=1536M
-CPUQuota=150%
+# Resource limits reviewed for Oracle Cloud Always Free AMD micro:
+# 945 MiB RAM, 2.5 GiB swap, 1 shared OCPU. The game keeps RAM and CPU priority;
+# deployment work runs in trust-nobody-autodeploy.service with separate limits.
+# Reality check: typical idle game memory is about 100-200 MiB. Raise MemoryMax
+# only after measuring with ROOM_MAX higher than 50.
+MemoryHigh=384M
+MemoryMax=512M
+MemorySwapMax=1024M
+CPUQuota=120%
+OOMScoreAdjust=-200
 EOF
 
-UNIT_EXISTED=0
-DROPIN_EXISTED=0
-[ -f "$SERVICE_FILE" ] && UNIT_EXISTED=1
-[ -f "$DROPIN_FILE" ] && DROPIN_EXISTED=1
-
-if [ "$UNIT_EXISTED" -eq 0 ] || ! cmp -s "$TMP_DIR/trust-nobody.service" "$SERVICE_FILE"; then
-  backup_file "$SERVICE_FILE" "trust-nobody.service"
-  install -m 644 -o root -g root "$TMP_DIR/trust-nobody.service" "$SERVICE_FILE"
-  UNIT_CHANGED=1
-  log "Installed systemd unit: $SERVICE_FILE"
+if [ ! -f "$AUTO_DEPLOY_CONF" ]; then
+  cat > "$TMP_DIR/autodeploy.conf" <<'EOF'
+# TRUST NOBODY automatic deployment settings (root-owned, mode 644).
+# AUTO_DEPLOY_ENABLED: true or false. The timer also checks this value at each run.
+AUTO_DEPLOY_ENABLED=true
+# How often trust-nobody-autodeploy.timer checks for approved release tags.
+AUTO_DEPLOY_INTERVAL=5min
+# Existing matches may finish up to this many seconds before a planned restart.
+DRAIN_TIMEOUT_SECONDS=180
+EOF
+  install -m 644 -o root -g root "$TMP_DIR/autodeploy.conf" "$AUTO_DEPLOY_CONF"
+  log "Created auto-deploy config: $AUTO_DEPLOY_CONF (enabled, every 5min, drain timeout 180s)"
 else
-  log "Systemd unit unchanged: $SERVICE_FILE"
+  chown root:root "$AUTO_DEPLOY_CONF"
+  chmod 644 "$AUTO_DEPLOY_CONF"
+  log "Keeping existing auto-deploy config: $AUTO_DEPLOY_CONF"
 fi
+AUTO_INTERVAL="$(auto_deploy_interval)"
+DRAIN_SECS="$(drain_timeout_seconds)"
+if auto_deploy_enabled; then AUTO_ENABLED_NOW=1; else AUTO_ENABLED_NOW=0; fi
 
-if [ ! -f "$DROPIN_FILE" ] || ! cmp -s "$TMP_DIR/10-limits.conf" "$DROPIN_FILE"; then
-  backup_file "$DROPIN_FILE" "10-limits.conf"
-  install -d -m 755 -o root -g root "$DROPIN_DIR"
-  install -m 644 -o root -g root "$TMP_DIR/10-limits.conf" "$DROPIN_FILE"
-  DROPIN_CHANGED=1
-  log "Installed resource limits: MemoryHigh=${MEM_HIGH}M MemoryMax=${MEM_MAX}M MemorySwapMax=1536M CPUQuota=150%"
-else
-  log "Resource limits unchanged: $DROPIN_FILE"
-fi
+sed "s|__AUTO_DEPLOY_INTERVAL__|${AUTO_INTERVAL}|g" "$SCRIPT_DIR/trust-nobody-autodeploy.timer" > "$TMP_DIR/trust-nobody-autodeploy.timer"
+grep -q "^OnUnitActiveSec=${AUTO_INTERVAL}$" "$TMP_DIR/trust-nobody-autodeploy.timer" || die "Could not render the auto-deploy timer interval."
+cp "$SCRIPT_DIR/trust-nobody-autodeploy.service" "$TMP_DIR/trust-nobody-autodeploy.service"
 
-if [ "$UNIT_CHANGED" -eq 1 ] || [ "$DROPIN_CHANGED" -eq 1 ]; then
+declare -A FILE_CHANGED=() FILE_EXISTED=()
+install_systemd_file() {
+  local src="$1" dest="$2" name="$3"
+  if [ -f "$dest" ]; then FILE_EXISTED["$name"]=1; else FILE_EXISTED["$name"]=0; fi
+  FILE_CHANGED["$name"]=0
+  if [ ! -f "$dest" ] || ! cmp -s "$src" "$dest"; then
+    backup_file "$dest" "$name"
+    install -m 644 -o root -g root "$src" "$dest"
+    FILE_CHANGED["$name"]=1
+    log "Installed ${dest}"
+  else
+    log "Unchanged: ${dest}"
+  fi
+}
+install_systemd_file "$TMP_DIR/trust-nobody.service" "$SERVICE_FILE" "trust-nobody.service"
+install -d -m 755 -o root -g root "$DROPIN_DIR"
+install_systemd_file "$TMP_DIR/10-limits.conf" "$DROPIN_FILE" "10-limits.conf"
+install_systemd_file "$TMP_DIR/trust-nobody-autodeploy.service" "$AUTO_SERVICE_FILE" "trust-nobody-autodeploy.service"
+install_systemd_file "$TMP_DIR/trust-nobody-autodeploy.timer" "$AUTO_TIMER_FILE" "trust-nobody-autodeploy.timer"
+
+restore_systemd_files() {
+  local name dest
+  for name in trust-nobody.service 10-limits.conf trust-nobody-autodeploy.service trust-nobody-autodeploy.timer; do
+    case "$name" in
+      trust-nobody.service) dest="$SERVICE_FILE" ;;
+      10-limits.conf) dest="$DROPIN_FILE" ;;
+      trust-nobody-autodeploy.service) dest="$AUTO_SERVICE_FILE" ;;
+      trust-nobody-autodeploy.timer) dest="$AUTO_TIMER_FILE" ;;
+    esac
+    [ "${FILE_CHANGED[$name]:-0}" = "1" ] || continue
+    if [ "${FILE_EXISTED[$name]:-0}" = "1" ] && [ -n "$BACKUP_DIR" ] && [ -f "${BACKUP_DIR}/${name}" ]; then
+      cp -a "${BACKUP_DIR}/${name}" "$dest"
+    else
+      rm -f "$dest"
+    fi
+  done
+}
+
+if [ "${FILE_CHANGED[trust-nobody.service]:-0}" = "1" ] || [ "${FILE_CHANGED[10-limits.conf]:-0}" = "1" ] \
+   || [ "${FILE_CHANGED[trust-nobody-autodeploy.service]:-0}" = "1" ] || [ "${FILE_CHANGED[trust-nobody-autodeploy.timer]:-0}" = "1" ]; then
   if command -v systemd-analyze >/dev/null 2>&1; then
-    if ! systemd-analyze verify "$SERVICE_FILE" > "$TMP_DIR/verify.out" 2>&1; then
+    if ! systemd-analyze verify "$SERVICE_FILE" "$AUTO_SERVICE_FILE" "$AUTO_TIMER_FILE" > "$TMP_DIR/verify.out" 2>&1; then
       cat "$TMP_DIR/verify.out" >&2
-      if [ "$UNIT_CHANGED" -eq 1 ]; then
-        if [ "$UNIT_EXISTED" -eq 1 ] && [ -f "${BACKUP_DIR}/trust-nobody.service" ]; then
-          cp -a "${BACKUP_DIR}/trust-nobody.service" "$SERVICE_FILE"
-        else
-          rm -f "$SERVICE_FILE"
-        fi
-      fi
-      if [ "$DROPIN_CHANGED" -eq 1 ]; then
-        if [ "$DROPIN_EXISTED" -eq 1 ] && [ -f "${BACKUP_DIR}/10-limits.conf" ]; then
-          cp -a "${BACKUP_DIR}/10-limits.conf" "$DROPIN_FILE"
-        else
-          rm -f "$DROPIN_FILE"
-        fi
-      fi
+      restore_systemd_files
       die "systemd unit validation failed; previous systemd files restored."
     fi
     [ -s "$TMP_DIR/verify.out" ] && cat "$TMP_DIR/verify.out" >&2
@@ -527,6 +581,12 @@ if [ "$UNIT_CHANGED" -eq 1 ] || [ "$DROPIN_CHANGED" -eq 1 ]; then
     warn "systemd-analyze not found; skipping unit verification."
   fi
   systemctl daemon-reload
+fi
+
+# Stop the auto-deploy timer during setup (setup holds the deployment lock).
+# It is re-enabled or disabled according to AUTO_DEPLOY_ENABLED at the end.
+if systemctl is-active --quiet "$AUTO_TIMER_NAME" 2>/dev/null; then
+  systemctl stop "$AUTO_TIMER_NAME" || true
 fi
 
 # ---------- firewall (firewalld only; never disable, never open 8787) ----------
@@ -619,6 +679,9 @@ fi
 
 if [ "$KEEP_CADDY" -eq 1 ]; then
   log "Existing Caddy configuration for ${DOMAIN} already proxies to 127.0.0.1:8787; keeping it unchanged"
+  if ! grep -q '/api/internal/' "$CADDYFILE"; then
+    warn "Existing Caddyfile has no /api/internal/* block. The backend still rejects public internal calls (token + loopback + proxy-header checks). Add the block from ${REPO_DIR}/deploy/oracle/Caddyfile when convenient."
+  fi
 elif [ "$EXISTING_CADDY_PROXIES" -eq 1 ] && [ -n "$EXISTING_DOMAIN" ] && [ "$EXISTING_DOMAIN" != "$DOMAIN" ] && [ "${TN_REPLACE_CADDY:-0}" != "1" ]; then
   die "Caddy already proxies to 127.0.0.1:8787 for '${EXISTING_DOMAIN}', not '${DOMAIN}'. Refusing to overwrite a working configuration. Set TN_REPLACE_CADDY=1 if you really want to replace it."
 elif [ -f "$CADDYFILE" ] && [ "${SITE_COUNT:-0}" -gt 1 ] && [ "${TN_REPLACE_CADDY:-0}" != "1" ]; then
@@ -640,23 +703,22 @@ fi
 ensure_selinux_for_caddy
 
 # ---------- start services ----------
-systemctl enable "$SERVICE" >/dev/null 2>&1 || true
-if [ "$ENV_CHANGED" -eq 1 ] || [ "$UNIT_CHANGED" -eq 1 ] || [ "$DROPIN_CHANGED" -eq 1 ] || [ "$DEPS_CHANGED" -eq 1 ]; then
+NEED_RESTART=0
+if [ "$ENV_CHANGED" -eq 1 ] || [ "${FILE_CHANGED[trust-nobody.service]:-0}" = "1" ] \
+   || [ "${FILE_CHANGED[10-limits.conf]:-0}" = "1" ] || [ "$INITIAL_ACTIVATION" -eq 1 ]; then
   NEED_RESTART=1
 fi
 systemctl is-active --quiet "$SERVICE" || NEED_RESTART=1
+systemctl enable "$SERVICE" >/dev/null 2>&1 || true
 if [ "$NEED_RESTART" -eq 1 ]; then
-  log "Starting/restarting ${SERVICE}"
+  log "Starting/restarting ${SERVICE} with the active release"
   systemctl restart "$SERVICE"
 else
   log "${SERVICE} is already running with the current configuration; no restart needed"
 fi
 
-if ! wait_for_local_health; then
-  echo "--- systemctl status ${SERVICE} ---" >&2
-  systemctl status "$SERVICE" --no-pager -l >&2 || true
-  echo "--- last log lines ---" >&2
-  journalctl -u "$SERVICE" -n 80 --no-pager >&2 || true
+if ! wait_local_health; then
+  print_service_logs
   die "The game server did not become healthy on 127.0.0.1:${GAME_PORT}. Fix the error above and rerun the script."
 fi
 log "Local health check passed: http://127.0.0.1:${GAME_PORT}/api/health"
@@ -686,7 +748,7 @@ fi
 ensure_selinux_for_caddy
 
 # ---------- verification ----------
-if ! wait_for_https_health; then
+if ! wait_https_health; then
   echo "HTTPS health check failed: https://${DOMAIN}/api/health" >&2
   echo "Check DNS, Oracle VCN Security List (TCP 80/443), firewalld, and Caddy logs." >&2
   journalctl -u caddy -n 40 --no-pager >&2 || true
@@ -722,11 +784,26 @@ else
   warn "ss not found; skipping the bind address check."
 fi
 
+# Internal deploy endpoints: status works with the token, anonymous calls are
+# rejected on loopback and the public HTTPS route is blocked.
+INTERNAL_STATUS="$(internal_request GET /api/internal/status "$DEPLOY_TOKEN" || true)"
+if ! printf '%s' "$INTERNAL_STATUS" | grep -q '"activeMatches"'; then
+  die "Internal deploy status endpoint did not answer with the deploy token. Check DEPLOY_TOKEN in ${ENV_FILE} and ${SERVICE} logs."
+fi
+NOAUTH_CODE="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 -X POST "http://127.0.0.1:${GAME_PORT}/api/internal/drain" || true)"
+[ "$NOAUTH_CODE" = "403" ] || die "Internal drain endpoint is not protected against unauthenticated calls (HTTP ${NOAUTH_CODE})."
+PUBLIC_INTERNAL_CODE="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 8 "https://${DOMAIN}/api/internal/status" || true)"
+case "$PUBLIC_INTERNAL_CODE" in
+  403|404) ;;
+  *) die "Public internal deploy endpoint should be blocked (expected HTTP 403 or 404, got ${PUBLIC_INTERNAL_CODE})." ;;
+esac
+log "Internal deploy endpoints verified: token works, anonymous calls get ${NOAUTH_CODE}, public path returns ${PUBLIC_INTERNAL_CODE}"
+
 SECRET_BODY="$TMP_DIR/body.txt"
 check_secret_path() {
   local base="$1" path="$2" code
   code="$(curl -sS -o "$SECRET_BODY" -w '%{http_code}' --max-time 8 "${base}${path}" || true)"
-  if grep -qE 'DATABASE_URL=|postgres(ql)?://|SQLite format' "$SECRET_BODY" 2>/dev/null; then
+  if grep -qE 'DATABASE_URL=|DEPLOY_TOKEN=|postgres(ql)?://|SQLite format' "$SECRET_BODY" 2>/dev/null; then
     die "Possible secret content was returned by ${base}${path} (HTTP ${code})."
   fi
   if [ "$code" = "200" ]; then
@@ -746,11 +823,29 @@ if [ -n "$SSL_CA_PATH" ]; then
 fi
 SVC_USER="$(systemctl show -p User --value "$SERVICE" 2>/dev/null || true)"
 [ "$SVC_USER" = "trustnobody" ] || die "The ${SERVICE} service must run as trustnobody (found: ${SVC_USER:-empty})."
-[ "$(stat -c '%U' "$APP_DIR")" = "$DEPLOY_USER" ] || die "$APP_DIR must be owned by ${DEPLOY_USER}."
-if find "$APP_DIR" -xdev -perm -o+w -print -quit | grep -q .; then
-  die "World-writable files exist in $APP_DIR."
+[ "$(file_owner "$APP_ROOT")" = "root" ] || die "$APP_ROOT must be owned by root (found $(file_owner "$APP_ROOT"))."
+[ "$(file_owner "$RELEASES_DIR")" = "root" ] || die "$RELEASES_DIR must be owned by root."
+[ "$(file_owner "$REPO_DIR")" = "$DEPLOY_USER" ] || die "$REPO_DIR must be owned by ${DEPLOY_USER}."
+if [ -L "$CURRENT_LINK" ] && [ "$(file_owner "$CURRENT_LINK")" != "root" ]; then
+  die "$CURRENT_LINK must be owned by root."
 fi
-log "Ownership and permissions verified: code=${DEPLOY_USER}, service=trustnobody (read-only)"
+for CHECK_DIR in "$REPO_DIR" "$RELEASES_DIR"; do
+  if find "$CHECK_DIR" -xdev -perm -o+w -print -quit | grep -q .; then
+    die "World-writable files exist in $CHECK_DIR."
+  fi
+done
+[ "$(stat -c '%a %U %G' "$AUTO_DEPLOY_CONF")" = "644 root root" ] || die "$AUTO_DEPLOY_CONF must be root:root 644."
+log "Ownership and permissions verified: repository=${DEPLOY_USER}, releases/shared/state=root, service=trustnobody (read-only), current symlink=root"
+
+# Enable or disable the auto-deploy timer according to the config file.
+if [ "$AUTO_ENABLED_NOW" -eq 1 ]; then
+  systemctl enable "$AUTO_TIMER_NAME" >/dev/null 2>&1 || warn "Could not enable ${AUTO_TIMER_NAME}."
+  systemctl restart "$AUTO_TIMER_NAME" || warn "Could not start ${AUTO_TIMER_NAME}."
+  log "Auto-deploy timer enabled and started: every ${AUTO_INTERVAL}, drain timeout ${DRAIN_SECS}s"
+else
+  systemctl disable --now "$AUTO_TIMER_NAME" >/dev/null 2>&1 || true
+  log "Auto-deploy timer disabled by AUTO_DEPLOY_ENABLED=false in ${AUTO_DEPLOY_CONF}"
+fi
 
 if [ "$SSL_MODE" = "verify" ]; then
   if [ -n "$SSL_CA_PATH" ]; then
@@ -762,21 +857,30 @@ else
   TLS_SUMMARY="encrypted TLS without certificate verification (DATABASE_SSL=require)"
 fi
 
+ACTIVE_SHA="$(current_sha || echo unknown)"
+PREV_SHA="$(link_sha "$PREVIOUS_LINK" || echo none)"
 cat <<EOF
 
 Done.
 
+Active release   : ${ACTIVE_SHA} (previous: ${PREV_SHA})
+Layout           : ${APP_ROOT}/{repository,releases,current,previous,shared}
 Game server      : https://${DOMAIN}
 Website URL      : ${PAGES_URL}
 Allowed origins  : ${ALLOWED_ORIGINS}
 Backend bind     : ${GAME_HOST}:${GAME_PORT} (loopback only)
-Service account  : trustnobody (source owned by ${DEPLOY_USER}, read-only for the service)
-Env file         : ${ENV_FILE} (root:root, mode 600)
+Service account  : trustnobody (repository owned by ${DEPLOY_USER}; releases read-only)
+Env file         : ${ENV_FILE} (root:root, mode 600; internal DEPLOY_TOKEN set)
 Database TLS     : ${TLS_SUMMARY}
 ROOM_MAX         : ${ROOM_MAX} (initial untested value for the 1 GB host)
-Resource limits  : MemoryHigh=${MEM_HIGH}M MemoryMax=${MEM_MAX}M MemorySwapMax=1536M CPUQuota=150%
+App limits       : MemoryHigh=384M MemoryMax=512M MemorySwapMax=1024M CPUQuota=120% OOMScoreAdjust=-200
+Auto-deploy      : ${AUTO_DEPLOY_CONF} (enabled=${AUTO_ENABLED_NOW}, interval=${AUTO_INTERVAL}, drain=${DRAIN_SECS}s)
+Deploy scripts   : ${REPO_DIR}/deploy/oracle/
 Logs             : journalctl -u ${SERVICE} -f
-Upcoming updates : sudo bash ${APP_DIR}/deploy/oracle/update-ol9.sh
+Status           : sudo bash ${REPO_DIR}/deploy/oracle/status-ol9.sh
+Manual update    : sudo bash ${REPO_DIR}/deploy/oracle/release-ol9.sh
+Rollback         : sudo bash ${REPO_DIR}/deploy/oracle/rollback-ol9.sh --to-previous
+History/listing  : sudo bash ${REPO_DIR}/deploy/oracle/rollback-ol9.sh --list
 Backups          : ${BACKUP_DIR:-none needed}
 
 Cloudflare Pages settings: build command "npm run build", output directory "dist",
