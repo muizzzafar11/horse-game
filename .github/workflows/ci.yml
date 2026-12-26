@@ -17,9 +17,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm
@@ -49,7 +51,7 @@ jobs:
 
       - name: Upload Playwright artifacts on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: playwright-results
           path: |
@@ -61,9 +63,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm
@@ -81,9 +85,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
 
@@ -98,6 +104,7 @@ jobs:
       - name: Bash syntax check
         run: |
           bash -n deploy/oracle/common-ol9.sh
+          bash -n deploy/oracle/migrate-lib.sh
           bash -n deploy/oracle/setup-ol9.sh
           bash -n deploy/oracle/release-ol9.sh
           bash -n deploy/oracle/update-ol9.sh
@@ -106,11 +113,14 @@ jobs:
           bash -n deploy/oracle/auto-deploy-ol9.sh
           bash -n deploy/oracle/setup.sh
           bash -n tests/deploy/release-harness.sh
+          bash -n tests/deploy/migration-harness.sh
+          bash -n tests/deploy/setup-lib-harness.sh
 
       - name: ShellCheck deployment scripts
         run: |
           shellcheck -x \
             deploy/oracle/common-ol9.sh \
+            deploy/oracle/migrate-lib.sh \
             deploy/oracle/setup-ol9.sh \
             deploy/oracle/release-ol9.sh \
             deploy/oracle/update-ol9.sh \
@@ -118,16 +128,26 @@ jobs:
             deploy/oracle/status-ol9.sh \
             deploy/oracle/auto-deploy-ol9.sh \
             deploy/oracle/setup.sh \
-            tests/deploy/release-harness.sh
+            tests/deploy/release-harness.sh \
+            tests/deploy/migration-harness.sh \
+            tests/deploy/setup-lib-harness.sh
 
       - name: Release, rollback, lock and auto-deploy harness
         run: bash tests/deploy/release-harness.sh
+
+      - name: Migration failure recovery harness
+        run: bash tests/deploy/migration-harness.sh
+
+      - name: Setup library (Caddy merge, trusted bundle) harness
+        run: bash tests/deploy/setup-lib-harness.sh
 
   docker:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     needs: test
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - name: Build Docker image
         run: docker build -t trust-nobody:ci .

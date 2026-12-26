@@ -109,7 +109,13 @@ case "$url" in
       echo "unhealthy release" >&2
       exit 22
     fi
-    printf '{"ok":true}\n'
+    rel=""
+    if [ -L "${TN_APP_ROOT}/current" ]; then rel="$(basename "$(readlink "${TN_APP_ROOT}/current")")"; fi
+    if [ -n "$rel" ]; then
+      printf '{"ok":true,"ready":true,"release":"%s"}\n' "$rel"
+    else
+      printf '{"ok":true}\n'
+    fi
     exit 0
     ;;
   *)
@@ -182,7 +188,7 @@ git -C "$SEED" add -A
 git -C "$SEED" commit -m "Release A" >/dev/null
 git -C "$SEED" remote add origin "$ORIGIN"
 TAG_A="release-20260101-000001"
-git -C "$SEED" tag "$TAG_A"
+git -C "$SEED" tag -a -m "Release A" "$TAG_A"
 git -C "$SEED" push -u origin trust-nobody >/dev/null 2>&1
 git -C "$SEED" push origin "refs/tags/${TAG_A}" >/dev/null 2>&1
 SHA_A="$(git -C "$SEED" rev-parse HEAD)"
@@ -195,7 +201,7 @@ new_commit() {
   if [ "$unhealthy" = "1" ]; then : > "${SEED}/UNHEALTHY"; else rm -f "${SEED}/UNHEALTHY"; fi
   git -C "$SEED" add -A
   git -C "$SEED" commit -m "$msg" >/dev/null
-  if [ -n "$tag" ]; then git -C "$SEED" tag "$tag"; fi
+  if [ -n "$tag" ]; then git -C "$SEED" tag -a -m "$msg" "$tag"; fi
   git -C "$SEED" push origin trust-nobody >/dev/null 2>&1
   if [ -n "$tag" ]; then git -C "$SEED" push origin "refs/tags/${tag}" >/dev/null 2>&1; fi
 }
@@ -419,7 +425,7 @@ printf '// side branch\n' >> "${SEED}/src/server/index.ts"
 git -C "$SEED" add -A
 git -C "$SEED" commit -m "Side branch commit" >/dev/null
 SIDE_TAG="release-20260101-009999"
-git -C "$SEED" tag "$SIDE_TAG"
+git -C "$SEED" tag -a -m "Side branch release" "$SIDE_TAG"
 git -C "$SEED" push origin "refs/tags/${SIDE_TAG}" >/dev/null 2>&1
 git -C "$SEED" checkout trust-nobody >/dev/null 2>&1
 run bash "$auto_script" --retry
@@ -442,6 +448,102 @@ run bash "$rollback_script" --to-commit "$SHA_E"
 check_eq "$RC" "4" "rollback exits with code 4 when both target and original are unhealthy"
 check_eq "$(active_sha)" "$SHA_H" "current symlink still points to the original release after exit 4"
 rm -f "${TN_APP_ROOT}/releases/${SHA_E}/UNHEALTHY" "${TN_APP_ROOT}/releases/${SHA_H}/UNHEALTHY"
+
+# 19. Manual deployments follow the approved-tag policy; explicit emergency override.
+new_commit "Untagged emergency release" "" "1.9.0" "0"
+SHA_Z="$(git -C "$SEED" rev-parse HEAD)"
+# A deployment-user-writable local annotated tag must not authorize a release.
+git -C "$REPO" fetch origin trust-nobody >/dev/null 2>&1
+git -C "$REPO" tag -a -m "forged local tag" release-20260101-009997 "$SHA_Z"
+CALLS_BEFORE="$(npm_calls)"
+run bash "$release_script" --ref origin/trust-nobody
+check_ne "$RC" "0" "manual deploy of an untagged branch tip is refused"
+check_contains "$(cat "$OUT")" "no approved release-YYYYMMDD-HHMMSS tag" "manual refusal explains the approved-tag policy"
+check_eq "$(active_sha)" "$SHA_H" "refused manual deploy leaves the active release unchanged"
+check_eq "$(npm_calls)" "$CALLS_BEFORE" "refused manual deploy builds nothing"
+git -C "$REPO" tag -d "release-20260101-009997" >/dev/null 2>&1
+run bash "$release_script" --ref origin/trust-nobody --emergency-override
+check_ne "$RC" "0" "emergency override without a reason is refused"
+check_eq "$(active_sha)" "$SHA_H" "emergency override refusal leaves the active release unchanged"
+run bash "$release_script" --ref origin/trust-nobody --emergency-override --reason "Urgent security hotfix for test"
+check_eq "$RC" "0" "emergency override with a reason deploys the untagged commit"
+check_eq "$(active_sha)" "$SHA_Z" "emergency override activates the requested commit"
+check_eq "$(tail -n 1 "$TN_HISTORY_FILE" | cut -f5)" "emergency-override" "history records emergency-override mode"
+check_file "$TN_APP_ROOT/shared/emergency-overrides.log" "emergency override log file is written"
+check_contains "$(cat "$TN_APP_ROOT/shared/emergency-overrides.log")" "Urgent security hotfix for test" "emergency override log records the reason"
+check_contains "$(cat "$OUT")" "EMERGENCY OVERRIDE" "emergency override is logged to output"
+
+# 20. Resource pressure defers an approved deployment without marking it failed.
+new_commit "Release K" "release-20260101-000010" "2.0.0" "0"
+SHA_K="$(git -C "$SEED" rev-parse HEAD)"
+TAG_K="release-20260101-000010"
+CALLS_BEFORE="$(npm_calls)"
+run env TN_TEST_RESOURCE_CHECK=1 TN_TEST_AVAILABLE_MB=8 TN_TEST_SWAP_FREE_MB=512 TN_TEST_LOADAVG=0.1 TN_TEST_NCPU=2 \
+  bash "$release_script" --tag "$TAG_K"
+check_eq "$RC" "75" "manual deployment exits 75 when memory pressure defers it"
+check_contains "$(cat "$OUT")" "deferred" "deferred deployment logs a clear message"
+check_eq "$(active_sha)" "$SHA_Z" "deferred deployment leaves the active release unchanged"
+check_eq "$(npm_calls)" "$CALLS_BEFORE" "deferred deployment does not run npm ci"
+check_eq "$(state_val LAST_FAILED_TAG)" "" "deferred deployment does not mark the tag failed"
+run env TN_TEST_RESOURCE_CHECK=1 TN_TEST_AVAILABLE_MB=512 TN_TEST_SWAP_FREE_MB=512 TN_TEST_LOADAVG=9.0 TN_TEST_NCPU=2 \
+  bash "$release_script" --tag "$TAG_K" --no-fetch
+check_eq "$RC" "75" "manual deployment exits 75 when CPU load pressure defers it"
+check_eq "$(active_sha)" "$SHA_Z" "CPU-deferred deployment leaves the active release unchanged"
+run bash "$release_script" --tag "$TAG_K" --no-fetch
+check_eq "$RC" "0" "approved deployment succeeds when resource preflight passes"
+check_eq "$(active_sha)" "$SHA_K" "approved release K is active"
+
+# 21. A lightweight (non-annotated) tag is refused (fail closed).
+new_commit "Lightweight tag commit" "" "2.1.0" "0"
+TAG_LIGHT="release-20260101-000011"
+git -C "$SEED" tag "$TAG_LIGHT"
+git -C "$SEED" push origin "refs/tags/${TAG_LIGHT}" >/dev/null 2>&1
+run bash "$auto_script"
+check_ne "$RC" "0" "auto-deploy fails closed on a lightweight release tag"
+check_contains "$(cat "$OUT")" "not an annotated tag" "lightweight tag failure explains why"
+check_eq "$(active_sha)" "$SHA_K" "lightweight tag deploy leaves active release K unchanged"
+check_eq "$(state_val TAG_INTEGRITY_FAILED)" "1" "lightweight tag sets the integrity failure marker"
+git -C "$REPO" tag -d "$TAG_LIGHT" >/dev/null 2>&1
+git -C "$SEED" tag -d "$TAG_LIGHT" >/dev/null 2>&1
+git -C "$SEED" push origin ":refs/tags/${TAG_LIGHT}" >/dev/null 2>&1
+run bash "$auto_script"
+check_eq "$RC" "0" "auto-deploy recovers after the invalid tag is removed"
+check_eq "$(state_val TAG_INTEGRITY_FAILED)" "" "successful tag verification clears the integrity failure marker"
+
+# 22. A release tag that was replaced or redirected is refused (tag ledger).
+new_commit "Tampered tag target" "" "2.2.0" "0"
+SHA_TAMPER="$(git -C "$SEED" rev-parse HEAD)"
+git -C "$REPO" tag -d "$TAG_K" >/dev/null 2>&1
+git -C "$SEED" tag -f -a -m "Replaced tag" "$TAG_K" "$SHA_TAMPER" >/dev/null 2>&1
+git -C "$SEED" push origin "+refs/tags/${TAG_K}" >/dev/null 2>&1
+CALLS_BEFORE="$(npm_calls)"
+run bash "$auto_script"
+check_ne "$RC" "0" "auto-deploy fails closed when a release tag is replaced"
+check_contains "$(cat "$OUT")" "replaced or redirected" "tag replacement failure explains why"
+check_eq "$(active_sha)" "$SHA_K" "replaced tag does not change the active release"
+check_eq "$(npm_calls)" "$CALLS_BEFORE" "replaced tag builds nothing"
+check_eq "$(state_val TAG_INTEGRITY_FAILED)" "1" "replaced tag sets the integrity failure marker"
+
+# 23. Repository copies of root scripts are refused when a trusted copy exists.
+mkdir -p "${WORK}/trusted" "${WORK}/repo-deploy"
+printf 'old trusted\n' > "${WORK}/trusted/release-ol9.sh"
+printf 'different repo copy\n' > "${WORK}/repo-deploy/release-ol9.sh"
+run bash -c 'source "$1"; TEST_MODE=0; TRUSTED_DEPLOY_DIR="$2"; guard_trusted_execution "$3/release-ol9.sh"' _ \
+  "${ROOT}/deploy/oracle/common-ol9.sh" "${WORK}/trusted" "${WORK}/repo-deploy"
+check_ne "$RC" "0" "root execution of a repository script that differs from the trusted copy is refused"
+check_contains "$(cat "$OUT")" "Refusing to run" "trusted-execution refusal explains why"
+
+MIGRATION_HARNESS="${ROOT}/tests/deploy/migration-harness.sh"
+if [ -f "$MIGRATION_HARNESS" ]; then
+  run bash "$MIGRATION_HARNESS"
+  if [ "$RC" -eq 0 ]; then pass "migration harness passed"; else fail "migration harness failed"; fi
+fi
+
+SETUP_HARNESS="${ROOT}/tests/deploy/setup-lib-harness.sh"
+if [ -f "$SETUP_HARNESS" ]; then
+  run bash "$SETUP_HARNESS"
+  if [ "$RC" -eq 0 ]; then pass "setup library harness passed"; else fail "setup library harness failed"; fi
+fi
 
 echo
 echo "Deployment harness results: ${PASS} passed, ${FAIL} failed."

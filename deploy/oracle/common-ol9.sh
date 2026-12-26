@@ -8,51 +8,96 @@
 #   /opt/trust-nobody/current              symlink -> releases/<active-sha>
 #   /opt/trust-nobody/previous             symlink -> releases/<previous-sha>
 #   /opt/trust-nobody/shared               history and preserved legacy data
+#   /usr/local/lib/trust-nobody-deploy     root-owned trusted deploy scripts (never repo scripts)
 #   /etc/trust-nobody.env                  root:root 600 runtime environment
 #   /etc/trust-nobody-autodeploy.conf      root-controlled auto-deploy settings
 #
-# Every path can be overridden with TN_* variables for the local test harness.
+# In production all paths are fixed. TN_* overrides (paths, commands and
+# simulated resource values) are honoured only when TN_TEST_MODE=1 so a stray
+# environment variable cannot redirect a root deployment.
 # shellcheck shell=bash
-
-# Configuration variables are also read by the scripts that source this library.
 # shellcheck disable=SC2034
-APP_ROOT="${TN_APP_ROOT:-/opt/trust-nobody}"
-REPO_DIR="${TN_REPOSITORY_DIR:-$APP_ROOT/repository}"
-RELEASES_DIR="${TN_RELEASES_DIR:-$APP_ROOT/releases}"
-CURRENT_LINK="${TN_CURRENT_LINK:-$APP_ROOT/current}"
-PREVIOUS_LINK="${TN_PREVIOUS_LINK:-$APP_ROOT/previous}"
-SHARED_DIR="${TN_SHARED_DIR:-$APP_ROOT/shared}"
-ENV_FILE="${TN_ENV_FILE:-/etc/trust-nobody.env}"
-AUTO_DEPLOY_CONF="${TN_AUTO_DEPLOY_CONF:-/etc/trust-nobody-autodeploy.conf}"
-CA_FILE="${TN_CA_FILE:-/etc/trust-nobody-ca.crt}"
-CADDYFILE="${TN_CADDYFILE:-/etc/caddy/Caddyfile}"
-SYSTEMD_DIR="${TN_SYSTEMD_DIR:-/etc/systemd/system}"
-STATE_DIR="${TN_STATE_DIR:-/var/lib/trust-nobody}"
-STATE_FILE="${TN_STATE_FILE:-$STATE_DIR/auto-deploy.state}"
-HISTORY_FILE="${TN_HISTORY_FILE:-$SHARED_DIR/deploy-history.log}"
-LOCK_FILE="${TN_LOCK_FILE:-/run/lock/trust-nobody-deploy.lock}"
-NPM_CACHE_DIR="${TN_NPM_CACHE_DIR:-/var/cache/trust-nobody/npm}"
-BRANCH="${TN_BRANCH:-trust-nobody}"
-SERVICE="trust-nobody"
-APP_USER="trustnobody"
-GAME_PORT="${TN_GAME_PORT:-8787}"
-GAME_HOST="${TN_GAME_HOST:-127.0.0.1}"
-KEEP_RELEASES="${TN_KEEP_RELEASES:-3}"
-MIN_FREE_MB="${TN_MIN_FREE_MB:-512}"
-HEALTH_RETRIES="${TN_HEALTH_RETRIES:-45}"
-HEALTH_SLEEP="${TN_HEALTH_SLEEP:-1}"
-HTTPS_RETRIES="${TN_HTTPS_RETRIES:-20}"
-HTTPS_SLEEP="${TN_HTTPS_SLEEP:-2}"
-DRAIN_POLL_SECONDS="${TN_DRAIN_POLL_SECONDS:-2}"
+
 TEST_MODE="${TN_TEST_MODE:-0}"
-SYSTEMCTL_CMD="${TN_SYSTEMCTL:-systemctl}"
-CURL_CMD="${TN_CURL:-curl}"
-NPM_CMD="${TN_NPM:-npm}"
-GIT_CMD="${TN_GIT:-git}"
-NODE_CMD="${TN_NODE:-node}"
-TAR_CMD="${TN_TAR:-tar}"
-RSYNC_CMD="${TN_RSYNC:-rsync}"
-DATE_CMD="${TN_DATE:-date}"
+APP_USER="trustnobody"
+SERVICE="trust-nobody"
+BRANCH="trust-nobody"
+
+if [ "$TEST_MODE" = "1" ]; then
+  APP_ROOT="${TN_APP_ROOT:-/opt/trust-nobody}"
+  REPO_DIR="${TN_REPOSITORY_DIR:-$APP_ROOT/repository}"
+  RELEASES_DIR="${TN_RELEASES_DIR:-$APP_ROOT/releases}"
+  CURRENT_LINK="${TN_CURRENT_LINK:-$APP_ROOT/current}"
+  PREVIOUS_LINK="${TN_PREVIOUS_LINK:-$APP_ROOT/previous}"
+  SHARED_DIR="${TN_SHARED_DIR:-$APP_ROOT/shared}"
+  TRUSTED_DEPLOY_DIR="${TN_TRUSTED_DEPLOY_DIR:-$APP_ROOT/trusted-deploy}"
+  ENV_FILE="${TN_ENV_FILE:-/etc/trust-nobody.env}"
+  AUTO_DEPLOY_CONF="${TN_AUTO_DEPLOY_CONF:-/etc/trust-nobody-autodeploy.conf}"
+  CA_FILE="${TN_CA_FILE:-/etc/trust-nobody-ca.crt}"
+  CADDYFILE="${TN_CADDYFILE:-/etc/caddy/Caddyfile}"
+  SYSTEMD_DIR="${TN_SYSTEMD_DIR:-/etc/systemd/system}"
+  STATE_DIR="${TN_STATE_DIR:-/var/lib/trust-nobody}"
+  STATE_FILE="${TN_STATE_FILE:-$STATE_DIR/auto-deploy.state}"
+  HISTORY_FILE="${TN_HISTORY_FILE:-$SHARED_DIR/deploy-history.log}"
+  EMERGENCY_LOG="${TN_EMERGENCY_LOG:-$SHARED_DIR/emergency-overrides.log}"
+  TAG_LEDGER_FILE="${TN_TAG_LEDGER_FILE:-$STATE_DIR/release-tag-ledger}"
+  LOCK_FILE="${TN_LOCK_FILE:-/run/trust-nobody/deploy.lock}"
+  NPM_CACHE_DIR="${TN_NPM_CACHE_DIR:-/var/cache/trust-nobody/npm}"
+  GAME_PORT="${TN_GAME_PORT:-8787}"
+  GAME_HOST="${TN_GAME_HOST:-127.0.0.1}"
+  KEEP_RELEASES="${TN_KEEP_RELEASES:-3}"
+  HEALTH_RETRIES="${TN_HEALTH_RETRIES:-45}"
+  HEALTH_SLEEP="${TN_HEALTH_SLEEP:-1}"
+  HTTPS_RETRIES="${TN_HTTPS_RETRIES:-20}"
+  HTTPS_SLEEP="${TN_HTTPS_SLEEP:-2}"
+  DRAIN_POLL_SECONDS="${TN_DRAIN_POLL_SECONDS:-2}"
+  SYSTEMCTL_CMD="${TN_SYSTEMCTL:-systemctl}"
+  CURL_CMD="${TN_CURL:-curl}"
+  NPM_CMD="${TN_NPM:-npm}"
+  GIT_CMD="${TN_GIT:-git}"
+  NODE_CMD="${TN_NODE:-node}"
+  TAR_CMD="${TN_TAR:-tar}"
+  RSYNC_CMD="${TN_RSYNC:-rsync}"
+  DATE_CMD="${TN_DATE:-date}"
+else
+  TEST_MODE="0"
+  APP_ROOT="/opt/trust-nobody"
+  REPO_DIR="$APP_ROOT/repository"
+  RELEASES_DIR="$APP_ROOT/releases"
+  CURRENT_LINK="$APP_ROOT/current"
+  PREVIOUS_LINK="$APP_ROOT/previous"
+  SHARED_DIR="$APP_ROOT/shared"
+  TRUSTED_DEPLOY_DIR="/usr/local/lib/trust-nobody-deploy"
+  ENV_FILE="/etc/trust-nobody.env"
+  AUTO_DEPLOY_CONF="/etc/trust-nobody-autodeploy.conf"
+  CA_FILE="/etc/trust-nobody-ca.crt"
+  CADDYFILE="/etc/caddy/Caddyfile"
+  SYSTEMD_DIR="/etc/systemd/system"
+  STATE_DIR="/var/lib/trust-nobody"
+  STATE_FILE="$STATE_DIR/auto-deploy.state"
+  HISTORY_FILE="$SHARED_DIR/deploy-history.log"
+  EMERGENCY_LOG="$SHARED_DIR/emergency-overrides.log"
+  TAG_LEDGER_FILE="$STATE_DIR/release-tag-ledger"
+  LOCK_FILE="/run/trust-nobody/deploy.lock"
+  NPM_CACHE_DIR="/var/cache/trust-nobody/npm"
+  GAME_PORT="8787"
+  GAME_HOST="127.0.0.1"
+  KEEP_RELEASES="3"
+  HEALTH_RETRIES="45"
+  HEALTH_SLEEP="1"
+  HTTPS_RETRIES="20"
+  HTTPS_SLEEP="2"
+  DRAIN_POLL_SECONDS="2"
+  SYSTEMCTL_CMD="systemctl"
+  CURL_CMD="curl"
+  NPM_CMD="npm"
+  GIT_CMD="git"
+  NODE_CMD="node"
+  TAR_CMD="tar"
+  RSYNC_CMD="rsync"
+  DATE_CMD="date"
+fi
+
 DOMAIN="${TN_DOMAIN:-}"
 DEPLOY_USER="${TN_DEPLOY_USER:-}"
 DEPLOY_GROUP=""
@@ -89,10 +134,29 @@ file_mode() {
   if stat -c '%a' "$1" >/dev/null 2>&1; then stat -c '%a' "$1"; else stat -f '%Lp' "$1"; fi
 }
 
+# ---------- trusted root script execution ----------
+# Root must never execute the deployment-user-writable copy of an operational
+# script. Setup installs a root-owned copy under TRUSTED_DEPLOY_DIR, and the
+# systemd unit calls that copy. A repository copy is refused if it differs
+# from the installed trusted copy.
+guard_trusted_execution() {
+  local script="$1" name real trusted
+  [ "$TEST_MODE" = "1" ] && return 0
+  name="$(basename "$script")"
+  real="$(readlink -f "$script" 2>/dev/null || printf '%s' "$script")"
+  trusted="${TRUSTED_DEPLOY_DIR}/${name}"
+  if [ "$real" = "$trusted" ]; then return 0; fi
+  if [ -f "$trusted" ] && cmp -s "$script" "$trusted"; then return 0; fi
+  die "Refusing to run ${script} as root: repository scripts are writable by the deployment user. Run ${trusted} instead, or rerun setup-ol9.sh to install a reviewed copy."
+}
+
 # ---------- locking (atomic mkdir lock with stale-PID recovery) ----------
 acquire_lock() {
   local lock_dir="${LOCK_FILE}.d" pid
   mkdir -p "$(dirname "$LOCK_FILE")" 2>/dev/null || true
+  if [ -L "$lock_dir" ]; then
+    die "Refusing to use symbolic link as deployment lock: $lock_dir"
+  fi
   if mkdir "$lock_dir" 2>/dev/null; then
     printf '%s\n' "$$" > "$lock_dir/pid"
     LOCK_HELD=1
@@ -100,7 +164,7 @@ acquire_lock() {
   fi
   if [ -f "$lock_dir/pid" ]; then
     pid="$(cat "$lock_dir/pid" 2>/dev/null || true)"
-    if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+    if [ -n "$pid" ] && [[ "$pid" =~ ^[0-9]+$ ]] && ! kill -0 "$pid" 2>/dev/null; then
       warn "Removing stale deployment lock (PID $pid is gone)."
       rm -rf "$lock_dir"
       if mkdir "$lock_dir" 2>/dev/null; then
@@ -139,7 +203,6 @@ resolve_deploy_user() {
       DEPLOY_USER="$SUDO_USER"
     fi
   fi
-  if [ -n "${TN_DEPLOY_USER:-}" ]; then DEPLOY_USER="$TN_DEPLOY_USER"; fi
   if [ -z "$DEPLOY_USER" ] || [ "$DEPLOY_USER" = "root" ]; then
     die "Set TN_DEPLOY_USER to the non-root account that owns the repository (for example opc)."
   fi
@@ -160,12 +223,20 @@ resolve_deploy_user() {
   fi
 }
 
+# Run commands as the deployment user with a minimal, root-independent
+# environment. Application installation and git work never run as root.
 as_deploy() {
   if [ "$TEST_MODE" = "1" ]; then
     env HOME="$DEPLOY_HOME" NPM_CONFIG_CACHE="$NPM_CACHE_DIR" "$@"
   else
-    runuser -u "$DEPLOY_USER" -- env HOME="$DEPLOY_HOME" PATH="/usr/local/bin:/usr/bin:/usr/sbin:/bin" \
-      USER="$DEPLOY_USER" LOGNAME="$DEPLOY_USER" NPM_CONFIG_CACHE="$NPM_CACHE_DIR" "$@"
+    runuser -u "$DEPLOY_USER" -- env -i \
+      HOME="$DEPLOY_HOME" \
+      PATH="/usr/local/bin:/usr/bin:/bin" \
+      USER="$DEPLOY_USER" LOGNAME="$DEPLOY_USER" \
+      LANG="C.UTF-8" LC_ALL="C.UTF-8" \
+      NPM_CONFIG_CACHE="$NPM_CACHE_DIR" \
+      NPM_CONFIG_UPDATE_NOTIFIER="false" \
+      "$@"
   fi
 }
 
@@ -185,6 +256,16 @@ own_deploy_path() {
   fi
   chown -R "$DEPLOY_USER:$DEPLOY_GROUP" "$path"
   chmod -R u+rwX,go+rX,go-w "$path"
+}
+
+# All git repository reads and fetches run as the deployment user. Root parses
+# immutable commit objects and symlinks only.
+git_repo() {
+  if [ "$TEST_MODE" != "1" ] && [ "$(id -u)" -ne 0 ]; then
+    GIT_TERMINAL_PROMPT=0 "$GIT_CMD" -C "$REPO_DIR" "$@"
+    return $?
+  fi
+  as_deploy env GIT_TERMINAL_PROMPT=0 "$GIT_CMD" -C "$REPO_DIR" "$@"
 }
 
 # ---------- domain and config ----------
@@ -211,6 +292,36 @@ detect_domain() {
   case "$DOMAIN" in
     ""|*[!A-Za-z0-9.-]*) DOMAIN="" ;;
   esac
+}
+
+conf_int() {
+  local key="$1" def="$2" min="$3" max="$4" v
+  v="$(trim "$(conf_get "$key" || true)")"
+  if [ -z "$v" ]; then printf '%s' "$def"; return 0; fi
+  if ! [[ "$v" =~ ^[0-9]+$ ]] || [ "$v" -lt "$min" ] || [ "$v" -gt "$max" ]; then
+    warn "Invalid ${key}='${v}' in ${AUTO_DEPLOY_CONF}; using ${def}."
+    printf '%s' "$def"
+    return 0
+  fi
+  printf '%s' "$v"
+}
+
+conf_float() {
+  local key="$1" def="$2" min="$3" max="$4" v ok
+  v="$(trim "$(conf_get "$key" || true)")"
+  if [ -z "$v" ]; then printf '%s' "$def"; return 0; fi
+  if ! [[ "$v" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+    warn "Invalid ${key}='${v}' in ${AUTO_DEPLOY_CONF}; using ${def}."
+    printf '%s' "$def"
+    return 0
+  fi
+  ok="$(awk -v v="$v" -v lo="$min" -v hi="$max" 'BEGIN { print (v >= lo && v <= hi) ? 1 : 0 }')"
+  if [ "$ok" != "1" ]; then
+    warn "Invalid ${key}='${v}' in ${AUTO_DEPLOY_CONF}; using ${def}."
+    printf '%s' "$def"
+    return 0
+  fi
+  printf '%s' "$v"
 }
 
 auto_deploy_enabled() {
@@ -243,6 +354,14 @@ auto_deploy_interval() {
     v="5min"
   fi
   printf '%s' "$v"
+}
+
+deploy_min_free_mb() {
+  if [ "$TEST_MODE" = "1" ] && [ -n "${TN_MIN_FREE_MB:-}" ]; then
+    printf '%s' "$TN_MIN_FREE_MB"
+    return 0
+  fi
+  conf_int DEPLOY_MIN_FREE_MB 512 64 8192
 }
 
 # ---------- state and history ----------
@@ -288,6 +407,14 @@ record_history() {
   chmod 644 "$HISTORY_FILE" 2>/dev/null || true
 }
 
+record_emergency_override() {
+  local sha="$1" tag="${2:--}" reason="$3" actor="${4:-operator}"
+  mkdir -p "$(dirname "$EMERGENCY_LOG")"
+  printf '%s\t%s\t%s\t%s\t%s\n' "$(now_utc)" "$sha" "$tag" "$actor" "$reason" >> "$EMERGENCY_LOG"
+  chmod 644 "$EMERGENCY_LOG" 2>/dev/null || true
+  warn "EMERGENCY OVERRIDE recorded in ${EMERGENCY_LOG}: ${reason}"
+}
+
 # ---------- symlinks and releases ----------
 link_sha() {
   local tab="$1" target raw
@@ -321,8 +448,8 @@ release_ready() {
 atomic_replace() {
   local src="$1" dst="$2"
   if mv -Tf "$src" "$dst" 2>/dev/null; then return 0; fi
-  if command -v node >/dev/null 2>&1; then
-    node -e "require('node:fs').renameSync(process.argv[1], process.argv[2])" "$src" "$dst" && return 0
+  if command -v "$NODE_CMD" >/dev/null 2>&1 || [ -x "$NODE_CMD" ]; then
+    "$NODE_CMD" -e "require('node:fs').renameSync(process.argv[1], process.argv[2])" "$src" "$dst" && return 0
   fi
   mv -f "$src" "$dst"
 }
@@ -330,6 +457,7 @@ atomic_replace() {
 set_symlink() {
   local link="$1" sha="$2" tmp
   if [ -z "$sha" ]; then rm -f "$link"; return 0; fi
+  [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || return 1
   [ -d "$RELEASES_DIR/$sha" ] || return 1
   tmp="${link}.tmp.$$"
   rm -f "$tmp"
@@ -355,15 +483,16 @@ ensure_layout_dirs() {
 }
 
 ensure_disk_space() {
-  local avail_mb
+  local need_mb avail_mb
+  need_mb="$(deploy_min_free_mb)"
   avail_mb="$(df -Pk "$RELEASES_DIR" 2>/dev/null | awk 'NR == 2 { print int($4 / 1024) }')"
   [ -n "$avail_mb" ] || return 0
-  if [ "$avail_mb" -lt "$MIN_FREE_MB" ]; then
-    warn "Low disk space (${avail_mb} MiB free). Pruning old releases first."
+  if [ "$avail_mb" -lt "$need_mb" ]; then
+    warn "Low disk space (${avail_mb} MiB free, need ${need_mb} MiB). Pruning old releases first."
     prune_releases
     avail_mb="$(df -Pk "$RELEASES_DIR" 2>/dev/null | awk 'NR == 2 { print int($4 / 1024) }')"
-    if [ -n "$avail_mb" ] && [ "$avail_mb" -lt "$MIN_FREE_MB" ]; then
-      warn "Not enough free disk space (${avail_mb} MiB free, need ${MIN_FREE_MB} MiB)."
+    if [ -n "$avail_mb" ] && [ "$avail_mb" -lt "$need_mb" ]; then
+      warn "Not enough free disk space (${avail_mb} MiB free, need ${need_mb} MiB)."
       return 1
     fi
   fi
@@ -378,7 +507,7 @@ prune_releases() {
   if [ -n "$prev" ] && [ "$prev" != "$cur" ]; then keep="${keep}${prev} "; count=$((count + 1)); fi
   if [ -f "$HISTORY_FILE" ]; then
     while IFS=$'\t' read -r _ status sha _tag _mode; do
-      [ "$status" = "success" ] || continue
+      case "$status" in success|initial) ;; *) continue ;; esac
       [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || continue
       case "$keep" in *" $sha "*) continue ;; esac
       [ "$count" -lt "$KEEP_RELEASES" ] || break
@@ -397,29 +526,96 @@ prune_releases() {
       *) log "Pruning old release ${sha}"; rm -rf "$dir" ;;
     esac
   done
-  # The current and previous symlinks must stay valid.
   if [ -n "$cur" ] && [ ! -d "$RELEASES_DIR/$cur" ]; then warn "Active release directory is missing: $cur"; fi
   if [ -n "$prev" ] && [ ! -d "$RELEASES_DIR/$prev" ]; then rm -f "$PREVIOUS_LINK"; fi
 }
 
-install_build_tools_if_missing() {
-  local missing=() spec c pkg
-  if [ "$TEST_MODE" = "1" ]; then return 1; fi
-  for spec in "gcc:gcc" "g++:gcc-c++" "make:make" "python3:python3"; do
-    c="${spec%%:*}"
-    pkg="${spec#*:}"
-    command -v "$c" >/dev/null 2>&1 || missing+=("$pkg")
+# ---------- pre-deployment resource preflight ----------
+# Defer a deployment when the host is under pressure. The timer tries again on
+# the next tick; no failed marker is recorded. Thresholds are configurable in
+# /etc/trust-nobody-autodeploy.conf (or TN_* overrides in TEST_MODE).
+preflight_deploy_resources() {
+  local reasons=() need_mb avail_mb free_mb after_mb
+  local mem_avail_mb="" swap_total_mb="" swap_free_mb="" loadavg="" ncpu=""
+  local min_avail min_swap max_load
+
+  need_mb="$(deploy_min_free_mb)"
+  avail_mb="$(df -Pk "$RELEASES_DIR" 2>/dev/null | awk 'NR == 2 { print int($4 / 1024) }')"
+  if [ -n "$avail_mb" ] && [ "$avail_mb" -lt "$need_mb" ]; then
+    log "Low disk space (${avail_mb} MiB free, need ${need_mb} MiB). Pruning old releases first."
+    prune_releases
+    after_mb="$(df -Pk "$RELEASES_DIR" 2>/dev/null | awk 'NR == 2 { print int($4 / 1024) }')"
+    if [ -n "$after_mb" ] && [ "$after_mb" -lt "$need_mb" ]; then
+      reasons+=("disk: ${after_mb} MiB free, need ${need_mb} MiB")
+    fi
+  fi
+
+  if [ "$TEST_MODE" != "1" ] || [ "${TN_TEST_RESOURCE_CHECK:-0}" = "1" ]; then
+    if [ "$TEST_MODE" = "1" ]; then
+      mem_avail_mb="${TN_TEST_AVAILABLE_MB:-512}"
+      swap_total_mb="${TN_TEST_SWAP_TOTAL_MB:-2560}"
+      swap_free_mb="${TN_TEST_SWAP_FREE_MB:-512}"
+      loadavg="${TN_TEST_LOADAVG:-0.10}"
+      ncpu="${TN_TEST_NCPU:-2}"
+    else
+      if [ ! -r /proc/meminfo ] || [ ! -r /proc/loadavg ]; then
+        warn "Cannot read /proc/meminfo or /proc/loadavg; deferring deployment."
+        return 1
+      fi
+      mem_avail_mb="$(awk '/^MemAvailable:/ { print int($2 / 1024) }' /proc/meminfo)"
+      swap_total_mb="$(awk '/^SwapTotal:/ { print int($2 / 1024) }' /proc/meminfo)"
+      swap_free_mb="$(awk '/^SwapFree:/ { print int($2 / 1024) }' /proc/meminfo)"
+      loadavg="$(awk '{ print $1 }' /proc/loadavg)"
+      ncpu="$(nproc 2>/dev/null || echo 1)"
+    fi
+    min_avail="$(conf_int DEPLOY_MIN_AVAILABLE_MB 192 32 2048)"
+    min_swap="$(conf_int DEPLOY_MIN_SWAP_FREE_MB 96 0 4096)"
+    max_load="$(conf_float DEPLOY_MAX_LOAD_PER_CPU 2.0 0.1 64)"
+    if [ -z "$mem_avail_mb" ] || [ "$mem_avail_mb" -lt "$min_avail" ]; then
+      reasons+=("memory: ${mem_avail_mb:-unknown} MiB available, need ${min_avail} MiB")
+    fi
+    if [ -n "$swap_total_mb" ] && [ "$swap_total_mb" -gt 0 ] && [ -n "$swap_free_mb" ] && [ "$swap_free_mb" -lt "$min_swap" ]; then
+      reasons+=("swap: ${swap_free_mb} MiB free, need ${min_swap} MiB")
+    fi
+    if [ -n "$loadavg" ] && [ -n "$ncpu" ] && [ "$ncpu" -gt 0 ]; then
+      if awk -v l="$loadavg" -v n="$ncpu" -v m="$max_load" 'BEGIN { exit !((l / n) > m) }'; then
+        reasons+=("cpu: load1 ${loadavg} across ${ncpu} CPU(s), limit ${max_load} per CPU")
+      fi
+    fi
+    free_mb="${after_mb:-$avail_mb}"
+    if [ "${#reasons[@]}" -eq 0 ]; then
+      log "Resource preflight passed: disk=${free_mb:-unknown}MiB free, memory=${mem_avail_mb}MiB available, swap=${swap_free_mb}MiB free, load1=${loadavg}/${ncpu} CPU"
+    fi
+  fi
+
+  if [ "${#reasons[@]}" -gt 0 ]; then
+    local r
+    for r in "${reasons[@]}"; do warn "Resource pressure detected: ${r}."; done
+    return 1
+  fi
+  return 0
+}
+
+# ---------- build tools check (installed by setup, never by auto-deploy) ----------
+build_tools_available() {
+  local spec c
+  if [ "$TEST_MODE" = "1" ]; then return 0; fi
+  for spec in gcc g++ make python3; do
+    c="$spec"
+    if ! command -v "$c" >/dev/null 2>&1; then
+      warn "Native build tool '${c}' is missing. Run setup-ol9.sh on the server to install gcc, gcc-c++, make and python3."
+      return 1
+    fi
   done
-  [ "${#missing[@]}" -gt 0 ] || return 1
-  log "Installing native build tools for better-sqlite3: ${missing[*]}"
-  dnf install -y "${missing[@]}"
   return 0
 }
 
 # Prepare an isolated release directory from a committed git SHA. No files in
-# the repository working tree or the active release are modified.
+# the repository working tree or the active release are modified. Git reads
+# and npm ci run as the deployment user; builds never invoke dnf or root-run
+# npm lifecycle scripts.
 build_release() {
-  local sha="$1" dir tmp flags ok retried
+  local sha="$1" dir tmp flags
   [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { warn "Invalid release commit: ${sha}"; return 1; }
   dir="$RELEASES_DIR/$sha"
   [ -d "$REPO_DIR/.git" ] || { warn "Git repository not found at $REPO_DIR"; return 1; }
@@ -428,42 +624,34 @@ build_release() {
     return 0
   fi
   ensure_disk_space || return 1
+  build_tools_available || return 1
   log "Preparing release ${sha} in an isolated directory"
   tmp="${RELEASES_DIR}/.build-${sha}-$$"
-  rm -rf "$tmp"
+  rm -rf "$RELEASES_DIR"/.build-* "$tmp"
   mkdir -p "$tmp"
-  if ! "$GIT_CMD" -C "$REPO_DIR" archive "$sha" | "$TAR_CMD" -x -C "$tmp"; then
+  if ! git_repo archive "$sha" | "$TAR_CMD" -x -C "$tmp"; then
     warn "git archive failed for ${sha}"
     rm -rf "$tmp"
     return 1
   fi
-  if [ ! -f "$tmp/package.json" ] || [ ! -f "$tmp/package-lock.json" ]; then
-    warn "Release archive for ${sha} is missing package.json or package-lock.json"
+  if [ ! -f "$tmp/package.json" ] || [ -L "$tmp/package.json" ] \
+     || [ ! -f "$tmp/package-lock.json" ] || [ -L "$tmp/package-lock.json" ]; then
+    warn "Release archive for ${sha} is missing regular package.json or package-lock.json files"
     rm -rf "$tmp"
     return 1
   fi
   own_deploy_path "$tmp"
   ensure_npm_cache
   flags=(--omit=dev)
-  if ! PKG_JSON="$tmp/package.json" "$NODE_CMD" -e "const p=require(process.env.PKG_JSON); process.exit(p.dependencies && p.dependencies.tsx ? 0 : 1)"; then
+  if ! PKG_JSON="$tmp/package.json" as_deploy "$NODE_CMD" -e "const p=require(process.env.PKG_JSON); process.exit(p.dependencies && p.dependencies.tsx ? 0 : 1)"; then
     warn "Commit ${sha} lists tsx as a devDependency; using --include=dev as a compatibility fallback."
     flags=(--include=dev)
   fi
-  ok=0
-  retried=0
-  while [ "$ok" -eq 0 ]; do
-    if ( cd "$tmp" && as_deploy env NODE_OPTIONS="--max-old-space-size=256" "$NPM_CMD" ci "${flags[@]}" --no-audit --no-fund --prefer-offline ); then
-      ok=1
-      break
-    fi
-    if [ "$retried" -eq 0 ] && install_build_tools_if_missing; then
-      retried=1
-      continue
-    fi
+  if ! ( cd "$tmp" && as_deploy env NODE_OPTIONS="--max-old-space-size=256" "$NPM_CMD" ci "${flags[@]}" --no-audit --no-fund --prefer-offline ); then
     warn "npm ci failed for release ${sha}"
     rm -rf "$tmp"
     return 1
-  done
+  fi
   if [ ! -d "$tmp/node_modules/tsx" ]; then
     warn "tsx is missing after npm ci in release ${sha}"
     rm -rf "$tmp"
@@ -487,38 +675,142 @@ build_release() {
 tag_for_sha() {
   local sha="$1"
   [ -d "$REPO_DIR/.git" ] || return 1
-  "$GIT_CMD" -C "$REPO_DIR" tag --points-at "$sha" --list 'release-*' 2>/dev/null \
+  git_repo tag --points-at "$sha" --list 'release-*' 2>/dev/null \
     | grep -E '^release-[0-9]{8}-[0-9]{6}$' | sort -r | head -n 1
 }
 
 newest_release_tag() {
   [ -d "$REPO_DIR/.git" ] || return 1
-  "$GIT_CMD" -C "$REPO_DIR" tag -l 'release-*' 2>/dev/null \
+  git_repo tag -l 'release-*' 2>/dev/null \
     | grep -E '^release-[0-9]{8}-[0-9]{6}$' | sort -r | head -n 1
 }
 
 repo_is_shallow() {
-  [ "$("$GIT_CMD" -C "$REPO_DIR" rev-parse --is-shallow-repository 2>/dev/null || echo false)" = "true" ]
+  [ "$(git_repo rev-parse --is-shallow-repository 2>/dev/null || echo false)" = "true" ]
+}
+
+# Fixed authorization remote. In production the URL is hard-coded so a
+# deployment-user change to .git/config cannot redirect release authorization
+# to a fake repository. Tests use the repository's local origin path.
+origin_url() {
+  if [ "$TEST_MODE" = "1" ]; then
+    if [ -n "${TN_ORIGIN_URL:-}" ]; then printf '%s' "$TN_ORIGIN_URL"; return 0; fi
+    "$GIT_CMD" -C "$REPO_DIR" config --get remote.origin.url 2>/dev/null || true
+  else
+    printf '%s' "https://github.com/muizzzafar11/trust-nobody.git"
+  fi
 }
 
 fetch_origin() {
-  as_deploy env GIT_TERMINAL_PROMPT=0 "$GIT_CMD" -C "$REPO_DIR" fetch --prune --prune-tags --tags origin
-}
-
-fetch_branch() {
-  as_deploy env GIT_TERMINAL_PROMPT=0 "$GIT_CMD" -C "$REPO_DIR" fetch --prune --tags origin \
+  local url
+  url="$(origin_url)"
+  [ -n "$url" ] || return 1
+  as_deploy env GIT_TERMINAL_PROMPT=0 "$GIT_CMD" -C "$REPO_DIR" fetch --prune --force --tags "$url" \
     "+refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}"
 }
 
+fetch_branch() {
+  local url
+  url="$(origin_url)"
+  [ -n "$url" ] || return 1
+  as_deploy env GIT_TERMINAL_PROMPT=0 "$GIT_CMD" -C "$REPO_DIR" fetch --prune --force --tags "$url" \
+    "+refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}"
+}
+
+# Query the fixed remote directly for release tags. Output records sorted by
+# tag name (newest first):
+#   annotated<TAB>tag<TAB>tag-object-sha<TAB>commit-sha
+#   lightweight<TAB>tag<TAB>object-sha<TAB>-
+# Local tag refs in the opc-owned repository are never trusted for approval.
+remote_tag_listing() {
+  local url listing
+  url="$(origin_url)"
+  [ -n "$url" ] || { warn "Cannot determine the git origin URL for release authorization."; return 1; }
+  listing="$(as_deploy env GIT_TERMINAL_PROMPT=0 "$GIT_CMD" ls-remote --tags "$url" 2>/dev/null)" || return 1
+  printf '%s\n' "$listing" | awk '
+    {
+      sha = $1; ref = $2
+      if (ref !~ /^refs\/tags\//) next
+      tag = ref; sub(/^refs\/tags\//, "", tag)
+      peeled = 0
+      if (tag ~ /\^\{\}$/) { sub(/\^\{\}$/, "", tag); peeled = 1 }
+      if (tag !~ /^release-[0-9]{8}-[0-9]{6}$/) next
+      seen[tag] = 1
+      if (peeled) { commit[tag] = sha; has_peel[tag] = 1 }
+      else { obj[tag] = sha }
+    }
+    END {
+      for (t in seen) {
+        if (has_peel[t]) printf "annotated\t%s\t%s\t%s\n", t, obj[t], commit[t]
+        else printf "lightweight\t%s\t%s\t-\n", t, obj[t]
+      }
+    }
+  ' | sort -t $'\t' -k2,2r
+}
+
+# Print the annotated remote tag "object-sha<TAB>commit-sha" for a tag, or
+# nothing when the tag is absent or not annotated on the remote.
+remote_tag_info() {
+  local tag="$1"
+  remote_tag_listing | awk -F'\t' -v t="$tag" '$1 == "annotated" && $2 == t { print $3 "\t" $4; exit }'
+}
+
+# Newest annotated remote release tag whose commit equals the requested SHA.
+remote_tag_for_commit() {
+  local sha="$1"
+  remote_tag_listing | awk -F'\t' -v sha="$sha" '$1 == "annotated" && $4 == sha { print $2; exit }'
+}
+
+# Record the first-seen tag object and commit for every remote release-* tag.
+# Only annotated tags on the fixed remote are accepted. A tag that is replaced
+# or redirected to another object/commit is refused (fail closed).
+verify_release_tags() {
+  local type tag obj commit listing line rec_obj rec_commit rec_ts
+  listing="$(remote_tag_listing)" || {
+    warn "Release authorization failed: cannot query remote release tags."
+    return 1
+  }
+  while IFS=$'\t' read -r type tag obj commit; do
+    [ -n "$tag" ] || continue
+    if [ "$type" != "annotated" ]; then
+      warn "Release authorization failed: tag ${tag} is not an annotated tag."
+      return 1
+    fi
+    if ! [[ "$obj" =~ ^[0-9a-f]{40}$ ]] || ! [[ "$commit" =~ ^[0-9a-f]{40}$ ]]; then
+      warn "Release authorization failed: tag ${tag} does not resolve to a commit."
+      return 1
+    fi
+    line="$(awk -F'\t' -v t="$tag" '$1 == t { print; exit }' "$TAG_LEDGER_FILE" 2>/dev/null || true)"
+    if [ -n "$line" ]; then
+      IFS=$'\t' read -r _ rec_obj rec_commit rec_ts <<< "$line"
+      if [ "$rec_obj" != "$obj" ] || [ "$rec_commit" != "$commit" ]; then
+        warn "Release authorization failed: tag ${tag} was replaced or redirected (recorded ${rec_ts}: commit ${rec_commit}, tag object ${rec_obj}; now commit ${commit}, tag object ${obj})."
+        return 1
+      fi
+    else
+      mkdir -p "$(dirname "$TAG_LEDGER_FILE")"
+      printf '%s\t%s\t%s\t%s\n' "$tag" "$obj" "$commit" "$(now_utc)" >> "$TAG_LEDGER_FILE"
+      if [ "$TEST_MODE" != "1" ]; then
+        chmod 600 "$TAG_LEDGER_FILE"
+        chown root:root "$TAG_LEDGER_FILE" 2>/dev/null || true
+      fi
+      log "Recorded first-seen approved tag: ${tag} -> ${commit}"
+    fi
+  done <<< "$listing"
+  return 0
+}
+
 # Print "tag<TAB>sha" for the newest approved release that may be deployed, or
-# nothing. An approved release is a release-YYYYMMDD-HHMMSS tag created by the
-# release workflow (which requires CI success and environment approval), whose
-# commit is on origin/BRANCH and is a descendant of the active release.
-# A failed deploy or a manual rollback sets a floor tag: only strictly newer
-# tags are automatic candidates until an explicit retry clears the markers.
+# nothing. An approved release is an annotated release-YYYYMMDD-HHMMSS tag on
+# the fixed remote (created by the release workflow with CI success and
+# environment approval), whose commit is on origin/BRANCH and is a descendant
+# of the active release. A failed deploy or a manual rollback sets a floor tag:
+# only strictly newer tags are automatic candidates until an explicit retry
+# clears the markers.
 select_approved_release() {
-  local tag sha branch_sha floor failed_tag blocked_tag failed_sha blocked_sha current
-  branch_sha="$("$GIT_CMD" -C "$REPO_DIR" rev-parse --verify "origin/${BRANCH}^{commit}" 2>/dev/null || true)"
+  local type tag obj sha branch_sha floor failed_tag blocked_tag failed_sha blocked_sha current rec listing
+  listing="$(remote_tag_listing)" || return 1
+  branch_sha="$(git_repo rev-parse --verify "origin/${BRANCH}^{commit}" 2>/dev/null || true)"
   [ -n "$branch_sha" ] || return 1
   failed_tag="$(state_get LAST_FAILED_TAG || true)"
   blocked_tag="$(state_get BLOCKED_TAG || true)"
@@ -526,47 +818,81 @@ select_approved_release() {
   blocked_sha="$(state_get BLOCKED_SHA || true)"
   current="$(current_sha || true)"
   floor="$(printf '%s\n%s\n' "$failed_tag" "$blocked_tag" | sort | tail -n 1)"
-  while IFS= read -r tag; do
+  while IFS=$'\t' read -r type tag obj sha; do
     [ -n "$tag" ] || continue
+    [ "$type" = "annotated" ] || continue
     if [ -n "$floor" ] && ! [[ "$tag" > "$floor" ]]; then
       break
     fi
-    sha="$("$GIT_CMD" -C "$REPO_DIR" rev-list -n 1 "$tag" 2>/dev/null || true)"
-    [ -n "$sha" ] || continue
+    rec="$(awk -F'\t' -v t="$tag" '$1 == t { print $3; exit }' "$TAG_LEDGER_FILE" 2>/dev/null || true)"
+    if [ -n "$rec" ] && [ "$rec" != "$sha" ]; then
+      warn "Refusing tag ${tag}: commit ${sha} does not match the recorded approved commit ${rec}."
+      return 1
+    fi
     if [ "$sha" = "$failed_sha" ] || [ "$sha" = "$blocked_sha" ]; then continue; fi
-    if ! "$GIT_CMD" -C "$REPO_DIR" merge-base --is-ancestor "$sha" "$branch_sha" 2>/dev/null; then
+    if ! git_repo cat-file -e "${sha}^{commit}" 2>/dev/null; then
+      warn "Skipping tag ${tag}: commit ${sha} is not present locally; run a fetch."
+      continue
+    fi
+    if ! git_repo merge-base --is-ancestor "$sha" "$branch_sha" 2>/dev/null; then
       warn "Skipping tag ${tag}: commit is not on origin/${BRANCH}."
       continue
     fi
     if [ "$sha" = "$current" ]; then continue; fi
-    if [ -n "$current" ] && "$GIT_CMD" -C "$REPO_DIR" cat-file -e "${current}^{commit}" 2>/dev/null; then
-      if ! "$GIT_CMD" -C "$REPO_DIR" merge-base --is-ancestor "$current" "$sha" 2>/dev/null; then
+    if [ -n "$current" ] && git_repo cat-file -e "${current}^{commit}" 2>/dev/null; then
+      if ! git_repo merge-base --is-ancestor "$current" "$sha" 2>/dev/null; then
         warn "Skipping tag ${tag}: it is not newer than the active release commit."
         continue
       fi
     fi
     printf '%s\t%s\n' "$tag" "$sha"
     return 0
-  done < <("$GIT_CMD" -C "$REPO_DIR" tag -l 'release-*' 2>/dev/null | grep -E '^release-[0-9]{8}-[0-9]{6}$' | sort -r)
+  done <<< "$listing"
   return 1
 }
 
 # ---------- health and draining ----------
 wait_local_health() {
-  local _
+  local expected="${1:-}" _ body
   for _ in $(seq 1 "$HEALTH_RETRIES"); do
-    if "$CURL_CMD" -fsS --max-time 3 "http://127.0.0.1:${GAME_PORT}/api/health" >/dev/null 2>&1; then return 0; fi
+    if body="$("$CURL_CMD" -fsS --max-time 3 "http://127.0.0.1:${GAME_PORT}/api/health" 2>/dev/null)"; then
+      if [ -n "$expected" ]; then
+        case "$body" in
+          *'"release":'*)
+            case "$body" in
+              *"\"release\":\"${expected}\""*) return 0 ;;
+            esac
+            ;;
+          *) return 0 ;;
+        esac
+      else
+        return 0
+      fi
+    fi
     [ "$HEALTH_SLEEP" = "0" ] || sleep "$HEALTH_SLEEP"
   done
   return 1
 }
 
 wait_https_health() {
-  local _
+  local expected="${1:-}" _ body
   detect_domain
   [ -n "$DOMAIN" ] || return 0
   for _ in $(seq 1 "$HTTPS_RETRIES"); do
-    if "$CURL_CMD" -fsS --max-time 6 "https://${DOMAIN}/api/health" >/dev/null 2>&1; then return 0; fi
+    if body="$("$CURL_CMD" -fsS --max-time 6 "https://${DOMAIN}/api/health" 2>/dev/null)"; then
+      if [ -n "$expected" ]; then
+        case "$body" in
+          *'"release":'*)
+            case "$body" in
+              *"\"release\":\"${expected}\""*) return 0 ;;
+            esac
+            ;;
+          *) return 0 ;;
+        esac
+      else
+        return 0
+      fi
+    fi
     [ "$HTTPS_SLEEP" = "0" ] || sleep "$HTTPS_SLEEP"
   done
   return 1
@@ -577,11 +903,9 @@ internal_request() {
   cfg="$(umask 077; mktemp "${TMPDIR:-/tmp}/tn-deploy-curl.XXXXXX")"
   printf 'header = "x-deploy-token: %s"\n' "$token" > "$cfg"
   if [ "$method" = "GET" ]; then
-    out="$("$CURL_CMD" -fsS --max-time 5 --config "$cfg" "http://127.0.0.1:${GAME_PORT}${path}")"
-    rc=$?
+    if out="$("$CURL_CMD" -fsS --max-time 5 --config "$cfg" "http://127.0.0.1:${GAME_PORT}${path}")"; then rc=0; else rc=$?; fi
   else
-    out="$("$CURL_CMD" -fsS --max-time 5 --config "$cfg" -X "$method" -H 'content-type: application/json' -d '{}' "http://127.0.0.1:${GAME_PORT}${path}")"
-    rc=$?
+    if out="$("$CURL_CMD" -fsS --max-time 5 --config "$cfg" -X "$method" -H 'content-type: application/json' -d '{}' "http://127.0.0.1:${GAME_PORT}${path}")"; then rc=0; else rc=$?; fi
   fi
   rm -f "$cfg"
   if [ "$rc" -eq 0 ]; then printf '%s' "$out"; fi
@@ -642,9 +966,9 @@ print_service_logs() {
 restart_and_check() {
   local sha="$1"
   "$SYSTEMCTL_CMD" restart "$SERVICE" || return 1
-  wait_local_health || return 1
+  wait_local_health "$sha" || return 1
   if [ -n "$DOMAIN" ] && [ "${TN_SKIP_PUBLIC_CHECK:-0}" != "1" ]; then
-    wait_https_health || return 1
+    wait_https_health "$sha" || return 1
   fi
   if [ -L "$CURRENT_LINK" ] && [ -n "$sha" ]; then
     [ "$(current_sha || true)" = "$sha" ] || return 1
@@ -655,6 +979,7 @@ restart_and_check() {
 # Deploy an already committed SHA as an isolated release, drain, switch the
 # symlink atomically, restart and verify. If health checks fail, restore the
 # previous symlink and restart it without reinstalling dependencies.
+# Return codes: 0 success, 1 failure, 75 deferred by resource preflight.
 deploy_release() {
   local sha="$1" tag="${2:-}" mode="${3:-manual}"
   local old_sha old_prev
@@ -669,6 +994,10 @@ deploy_release() {
     state_set LAST_OK_SHA "$sha"
     if [ -n "$tag" ]; then state_set LAST_OK_TAG "$tag"; else state_set LAST_OK_TAG "$(tag_for_sha "$sha" || true)"; fi
     return 0
+  fi
+  if ! preflight_deploy_resources; then
+    warn "Deployment deferred: resource pressure. Nothing was changed."
+    return 75
   fi
   if ! build_release "$sha"; then
     state_set LAST_FAILED_TAG "$tag"
@@ -726,6 +1055,56 @@ deploy_release() {
   state_clear LAST_FAILED_SHA
   state_clear BLOCKED_TAG
   state_clear BLOCKED_SHA
+  state_clear LAST_DEFERRED_TAG
+  state_clear LAST_DEFERRED_AT
   prune_releases
   return 0
+}
+
+# ---------- Caddy internal endpoint protection ----------
+caddy_has_internal_protection() {
+  local file="$1"
+  [ -f "$file" ] || return 1
+  grep -Eq '^[[:space:]]*(@[A-Za-z0-9_-]+[[:space:]]+path[[:space:]]+/api/internal([*[:space:]]|$)|handle[[:space:]]+/api/internal)' "$file"
+}
+
+# Insert a 404 responder for /api/internal and /api/internal/* before the
+# reverse_proxy line of the site block for the domain. Writes to out and
+# returns non-zero if the site or proxy line cannot be found safely. The
+# caller must validate with `caddy validate` before replacing the live file.
+merge_caddy_internal_protection() {
+  local src="$1" out="$2" domain="${3:-$DOMAIN}"
+  [ -n "$domain" ] || return 2
+  awk -v domain="$domain" '
+    function brace_delta(line,   tmp, opens, closes) {
+      sub(/#.*/, "", line)
+      tmp = line; opens = gsub(/\{/, "{", tmp)
+      tmp = line; closes = gsub(/\}/, "}", tmp)
+      return opens - closes
+    }
+    BEGIN { in_site = 0; depth = 0; done = 0; found_site = 0 }
+    {
+      line = $0
+      if (depth == 0 && line !~ /^[ \t]*#/ && line ~ /^[^ \t]/ && index(line, "{") > 0) {
+        addr = line
+        sub(/\{.*/, "", addr)
+        n = split(addr, parts, /[ \t,]+/)
+        for (i = 1; i <= n; i++) {
+          if (parts[i] == domain) { in_site = 1; found_site = 1; break }
+        }
+      }
+      if (in_site && depth == 1 && !done && line ~ /^[ \t]*reverse_proxy[ \t]+(127\.0\.0\.1|localhost):8787([ \t{]|$)/) {
+        match(line, /^[ \t]*/)
+        indent = substr(line, RSTART, RLENGTH)
+        print indent "@internal path /api/internal /api/internal/*"
+        print indent "respond @internal 404"
+        done = 1
+      }
+      print line
+      depth += brace_delta(line)
+      if (depth < 0) depth = 0
+      if (in_site && depth == 0) in_site = 0
+    }
+    END { if (!found_site || !done) exit 3 }
+  ' "$src" > "$out"
 }

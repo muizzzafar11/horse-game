@@ -15,6 +15,39 @@ import { unlocksForLevel } from '../engine/profile';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '../..');
 
+// The active release directory is /opt/trust-nobody/releases/<commit-sha> and
+// the systemd WorkingDirectory is /opt/trust-nobody/current (a symlink), so the
+// resolved process working directory identifies the running release. An
+// explicit TRUST_NOBODY_RELEASE_SHA environment value takes priority (used by
+// tests). Returns null outside a release layout.
+function resolveReleaseSha(): string | null {
+  const fromEnv = (process.env.TRUST_NOBODY_RELEASE_SHA || '').trim().toLowerCase();
+  if (/^[0-9a-f]{40}$/.test(fromEnv)) return fromEnv;
+  try {
+    const base = path.basename(fs.realpathSync(process.cwd())).toLowerCase();
+    if (/^[0-9a-f]{40}$/.test(base)) return base;
+  } catch { /* keep null */ }
+  return null;
+}
+
+async function probeReadiness(store: DataStore): Promise<{ ready: boolean; error?: string }> {
+  if (!store.ping) return { ready: true };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      Promise.resolve(store.ping()),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('timeout')), 2500);
+      }),
+    ]);
+    return { ready: true };
+  } catch {
+    return { ready: false, error: 'database_unavailable' };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 export interface TrustNobodyServer {
   config: ServerConfig;
   fastify: ReturnType<typeof Fastify>;
@@ -38,6 +71,7 @@ export async function buildServer(overrides: Partial<ServerConfig> = {}): Promis
     store = new Store(config.databasePath);
   }
   const fastify = Fastify({ logger: false, bodyLimit: 32 * 1024 });
+  const releaseSha = resolveReleaseSha();
 
   const io = new IOServer(fastify.server, {
     cors: {
@@ -88,7 +122,25 @@ export async function buildServer(overrides: Partial<ServerConfig> = {}): Promis
     return h.startsWith('Bearer ') ? h.slice(7) : h;
   };
 
-  fastify.get('/api/health', async () => ({ ok: true, now: Date.now(), uptimeSec: Math.round(process.uptime()) }));
+  // Readiness: HTTP 200 only when the data store answers (PostgreSQL SELECT 1
+  // or SQLite without a remote dependency). Includes the running release SHA so
+  // deployment scripts and the release workflow can verify the intended commit
+  // is actually serving, not an old process.
+  fastify.get('/api/health', async (_req, reply) => {
+    const db = await probeReadiness(store);
+    reply.header('cache-control', 'no-store');
+    if (!db.ready) reply.code(503);
+    return {
+      ok: db.ready,
+      ready: db.ready,
+      ...(db.error ? { error: db.error } : {}),
+      database: db.ready ? 'ok' : 'unavailable',
+      release: releaseSha,
+      draining: rooms.isDraining(),
+      now: Date.now(),
+      uptimeSec: Math.round(process.uptime()),
+    };
+  });
 
   // Internal deployment control. These endpoints are only for the deployment
   // scripts on the same host. They require DEPLOY_TOKEN, reject requests that

@@ -16,7 +16,7 @@ source "$SCRIPT_DIR/common-ol9.sh"
 
 usage() {
   cat <<'EOF'
-Usage: sudo ./rollback-ol9.sh [OPTIONS]
+Usage: sudo /usr/local/lib/trust-nobody-deploy/rollback-ol9.sh [OPTIONS]
 
 Options:
   --to-previous        Roll back to the release recorded in /opt/trust-nobody/previous (default)
@@ -38,7 +38,7 @@ list_releases() {
   echo "Layout: ${APP_ROOT}"
   echo "Current: ${cur:-none}"
   if [ -n "$cur" ]; then
-    echo "  subject: $("$GIT_CMD" -C "$REPO_DIR" log -1 --format='%h %s' "$cur" 2>/dev/null || echo 'unavailable')"
+    echo "  subject: $(git_repo log -1 --format='%h %s' "$cur" 2>/dev/null || echo 'unavailable')"
     echo "  tag:     $(tag_for_sha "$cur" 2>/dev/null || echo '-')"
   fi
   echo "Previous: ${prev:-none}"
@@ -54,7 +54,7 @@ list_releases() {
       if [ "$sha" = "$cur" ]; then status=" [current]"; fi
       if [ "$sha" = "$prev" ]; then status="${status} [previous]"; fi
       if ! release_ready "$sha"; then status="${status} [incomplete: dependencies missing]"; fi
-      printf '  %s  %-24s  %s%s\n' "$sha" "${tag:--}" "$("$GIT_CMD" -C "$REPO_DIR" log -1 --format='%cs %s' "$sha" 2>/dev/null || echo 'no git metadata')" "$status"
+      printf '  %s  %-24s  %s%s\n' "$sha" "${tag:--}" "$(git_repo log -1 --format='%cs %s' "$sha" 2>/dev/null || echo 'no git metadata')" "$status"
     done < <(list_release_shas)
   fi
   if [ "$any" -eq 0 ]; then echo "  (none)"; fi
@@ -85,11 +85,13 @@ while [ $# -gt 0 ]; do
 done
 
 if [ "$ACTION" = "list" ]; then
+  resolve_deploy_user
   list_releases
   exit 0
 fi
 
 require_root
+guard_trusted_execution "$0"
 trap release_lock EXIT
 acquire_lock
 resolve_deploy_user
@@ -111,7 +113,7 @@ else
   if [[ "$TARGET" =~ ^[0-9a-f]{40}$ ]] && [ -d "$RELEASES_DIR/$TARGET" ]; then
     target="$TARGET"
   else
-    target="$("$GIT_CMD" -C "$REPO_DIR" rev-parse --verify "${TARGET}^{commit}" 2>/dev/null || true)"
+    target="$(git_repo rev-parse --verify "${TARGET}^{commit}" 2>/dev/null || true)"
     if [ -z "$target" ]; then
       TARGET_LC="$(printf '%s' "$TARGET" | tr 'A-F' 'a-f')"
       if [[ "$TARGET_LC" =~ ^[0-9a-f]{4,40}$ ]]; then

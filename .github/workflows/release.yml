@@ -1,6 +1,11 @@
 name: Release
 
-# Manual production promotion:
+# Manual production promotion (fail closed):
+#   0. One-time setup: create the GitHub Environment "production" with required
+#      reviewers (and deployment branch restricted to trust-nobody), protect the
+#      trust-nobody and production branches and release-* tags with rulesets,
+#      then set repository variable PRODUCTION_ENVIRONMENT_PROTECTED=true.
+#      Without that variable this workflow refuses to run.
 #   1. Dispatch this workflow from branch trust-nobody.
 #   2. The verify job requires the commit to be the tip of origin/trust-nobody
 #      and to have a successful CI push run.
@@ -8,13 +13,16 @@ name: Release
 #      required reviewers on that environment in repository settings.
 #   4. After approval, the tag job re-checks the tip and CI status, creates an
 #      annotated tag release-YYYYMMDD-HHMMSS and pushes it.
-#   5. The Oracle Linux server polls public tags with git fetch (no SSH from
-#      GitHub, no self-hosted runner, no GitHub credentials on the server) and
-#      deploys only tags newer than the active release.
-# Optional: add a Cloudflare Pages deploy hook URL as the repository secret
-# CLOUDFLARE_PAGES_DEPLOY_HOOK to trigger the frontend production build after
-# the approved tag is created. The hook builds the production branch, which is
-# verified to be this same commit.
+#   5. The tag job waits for the Oracle Linux server to deploy that commit and
+#      report it healthy on /api/health (release field == approved SHA).
+#   6. Only then it fast-forwards the protected "production" branch to the
+#      approved SHA and triggers the optional Cloudflare Pages deploy hook.
+#      Cloudflare Pages must be configured with production branch "production"
+#      (not trust-nobody), so normal pushes to trust-nobody never deploy the
+#      frontend to production.
+# The Oracle Linux server polls public tags with git fetch (no SSH from GitHub,
+# no self-hosted runner, no GitHub credentials on the server) and deploys only
+# approved annotated tags newer than the active release.
 on:
   workflow_dispatch:
     inputs:
@@ -36,9 +44,23 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 0
+          persist-credentials: false
+
+      - name: Require configured release protections (fail closed)
+        env:
+          PROTECTED: ${{ vars.PRODUCTION_ENVIRONMENT_PROTECTED }}
+        run: |
+          set -euo pipefail
+          if [ "${PROTECTED}" != "true" ]; then
+            echo "Production release authorization is not established."
+            echo "Configure the 'production' environment with required reviewers, restrict deployment branches to trust-nobody, protect trust-nobody/production branches and release-* tags (rulesets), then set repository variable PRODUCTION_ENVIRONMENT_PROTECTED=true."
+            echo "On GitHub plans where private repositories cannot use required reviewers/tag rulesets, this workflow cannot be used safely; use the logged server-side emergency override instead."
+            exit 1
+          fi
+          echo "Operator attested that production environment and branch/tag protections are configured."
 
       - name: Verify branch tip and successful CI run for this commit
         env:
@@ -80,12 +102,12 @@ jobs:
   tag:
     needs: approve
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     permissions:
       contents: write
       actions: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 0
 
@@ -124,17 +146,89 @@ jobs:
             echo "- Commit: \`${TARGET_SHA}\`"
             echo "- Tag: \`${TAG}\`"
             echo "- CI run: verified successful before approval"
+            echo "- Backend health: waiting for deployment"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Wait for backend health for the approved commit
+        env:
+          TARGET_SHA: ${{ github.sha }}
+          HEALTH_URL: ${{ vars.PRODUCTION_HEALTH_URL || 'https://trust-nobody-api.duckdns.org' }}
+        run: |
+          set -euo pipefail
+          case "${HEALTH_URL}" in
+            https://*) ;;
+            *) echo "PRODUCTION_HEALTH_URL must start with https://"; exit 1 ;;
+          esac
+          deadline=$(( $(date +%s) + 900 ))
+          while :; do
+            body="$(curl -fsS --max-time 6 "${HEALTH_URL}/api/health" 2>/dev/null || true)"
+            if [ -n "${body}" ] && printf '%s' "${body}" | jq -e --arg sha "${TARGET_SHA}" \
+              '.ready == true and .release == $sha' >/dev/null 2>&1; then
+              echo "Backend is healthy and serving approved commit ${TARGET_SHA}."
+              exit 0
+            fi
+            if [ "$(date +%s)" -ge "${deadline}" ]; then
+              echo "Timed out waiting for the backend to serve ${TARGET_SHA}."
+              echo "The production frontend branch and Cloudflare Pages were NOT updated."
+              echo "Check the Oracle server timer/deployment logs, then rerun this workflow or update the frontend after backend health is verified."
+              exit 1
+            fi
+            sleep 10
+          done
+
+      - name: Publish approved commit to the production frontend branch
+        env:
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          : "${TAG:?TAG was not set by the tag step}"
+          git fetch origin trust-nobody --tags
+          TAG_SHA="$(git rev-parse --verify "refs/tags/${TAG}^{commit}")"
+          if [ "${TAG_SHA}" != "${TARGET_SHA}" ]; then
+            echo "Tag ${TAG} does not point to the approved commit ${TARGET_SHA}."
+            exit 1
+          fi
+          if git ls-remote --exit-code --heads origin production >/dev/null 2>&1; then
+            git fetch origin production
+            if ! git merge-base --is-ancestor origin/production "${TARGET_SHA}"; then
+              echo "origin/production has commits that are not ancestors of ${TARGET_SHA}; refusing to overwrite it."
+              exit 1
+            fi
+          fi
+          git push origin "${TARGET_SHA}:refs/heads/production"
+          REMOTE="$(git ls-remote origin refs/heads/production | awk '{print $1}')"
+          if [ "${REMOTE}" != "${TARGET_SHA}" ]; then
+            echo "origin/production verification failed (expected ${TARGET_SHA}, got ${REMOTE})."
+            exit 1
+          fi
+          {
+            echo "- Backend health: verified \`${TARGET_SHA}\`"
+            echo "- Frontend production branch: \`production\` -> \`${TARGET_SHA}\`"
           } >> "${GITHUB_STEP_SUMMARY}"
 
       - name: Trigger Cloudflare Pages production build (optional)
         env:
           CF_DEPLOY_HOOK: ${{ secrets.CLOUDFLARE_PAGES_DEPLOY_HOOK }}
+          TARGET_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           if [ -z "${CF_DEPLOY_HOOK}" ]; then
             echo "CLOUDFLARE_PAGES_DEPLOY_HOOK is not configured."
-            echo "Trigger the Cloudflare Pages production deploy for commit ${{ github.sha }} manually, or configure the deploy hook secret."
+            echo "Cloudflare Pages Git integration builds the production branch (production) after the approved push; otherwise trigger a production deploy for ${TARGET_SHA} manually."
             exit 0
           fi
-          curl -fsS -X POST "${CF_DEPLOY_HOOK}" >/dev/null
-          echo "Cloudflare Pages production deploy hook triggered for commit ${{ github.sha }} (${TAG:-unknown})."
+          case "${CF_DEPLOY_HOOK}" in
+            https://*) ;;
+            *) echo "CLOUDFLARE_PAGES_DEPLOY_HOOK must be an https URL"; exit 1 ;;
+          esac
+          REMOTE="$(git ls-remote origin refs/heads/production | awk '{print $1}')"
+          if [ "${REMOTE}" != "${TARGET_SHA}" ]; then
+            echo "origin/production moved after the approved push; not triggering the Cloudflare Pages hook."
+            exit 1
+          fi
+          cfg="$(umask 077; mktemp)"
+          trap 'rm -f "$cfg"' EXIT
+          # The deploy hook URL is a secret: keep it out of command arguments and logs.
+          printf 'url = "%s"\nrequest = "POST"\n' "${CF_DEPLOY_HOOK}" > "${cfg}"
+          curl -fsS --config "${cfg}" >/dev/null
+          echo "Cloudflare Pages production deploy hook triggered for approved commit ${TARGET_SHA} (production branch verified)."

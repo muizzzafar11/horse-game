@@ -37,6 +37,19 @@ describe('Deployment draining and internal controls', () => {
     expect((await internal('GET', '/api/internal/status', { 'x-deploy-token': TOKEN })).status).toBe(200);
   });
 
+  it('reports readiness, the running release and draining state on /api/health', async () => {
+    const res = await fetch(url + '/api/health');
+    expect(res.status).toBe(200);
+    expect(res.headers.get('cache-control')).toBe('no-store');
+    const body = await res.json() as { ok: boolean; ready: boolean; database: string; draining: boolean; release: string | null };
+    expect(body.ok).toBe(true);
+    expect(body.ready).toBe(true);
+    expect(body.database).toBe('ok');
+    expect(body.draining).toBe(false);
+    expect(body).toHaveProperty('release');
+    expect(body.release === null || /^[0-9a-f]{40}$/.test(body.release)).toBe(true);
+  });
+
   it('returns 404 for internal endpoints when no deploy token is configured', async () => {
     const { server: s, url: u } = await startTestServer({ deployToken: '' });
     try {

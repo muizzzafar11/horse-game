@@ -3,25 +3,27 @@ Description=TRUST NOBODY approved release check and pull deployment
 Documentation=https://github.com/muizzzafar11/trust-nobody
 After=network-online.target trust-nobody.service
 Wants=network-online.target
-ConditionPathExists=/opt/trust-nobody/repository/deploy/oracle/auto-deploy-ol9.sh
+ConditionPathExists=/usr/local/lib/trust-nobody-deploy/auto-deploy-ol9.sh
 ConditionPathExists=/etc/trust-nobody.env
 
 [Service]
 Type=oneshot
 User=root
 Group=root
-WorkingDirectory=/opt/trust-nobody/repository
-ExecStart=/bin/bash /opt/trust-nobody/repository/deploy/oracle/auto-deploy-ol9.sh
+# Only the root-owned trusted bundle is executed. The opc-owned repository is
+# data for git archive/fetch and is never executed as root.
+WorkingDirectory=/opt/trust-nobody
+ExecStart=/bin/bash /usr/local/lib/trust-nobody-deploy/auto-deploy-ol9.sh
 TimeoutStartSec=900
 Nice=10
 IOSchedulingClass=idle
 # Resource guard for npm ci + git fetch + health checks. The live game service
 # keeps priority (OOMScoreAdjust=-200 in its drop-in); a killed deployment is
 # rolled back and retried only by explicit approval.
-MemoryHigh=320M
-MemoryMax=448M
-MemorySwapMax=1536M
-CPUQuota=100%
+MemoryHigh=256M
+MemoryMax=384M
+MemorySwapMax=1280M
+CPUQuota=80%
 TasksMax=192
 OOMScoreAdjust=300
 NoNewPrivileges=true
@@ -31,5 +33,11 @@ ProtectSystem=full
 ProtectHome=read-only
 ProtectKernelTunables=true
 ProtectKernelModules=true
+ProtectKernelLogs=true
 ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 UMask=0022

@@ -7,6 +7,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=deploy/oracle/common-ol9.sh
 source "$SCRIPT_DIR/common-ol9.sh"
 
+resolve_deploy_user
 detect_domain
 cur="$(current_sha || true)"
 prev="$(link_sha "$PREVIOUS_LINK" || true)"
@@ -21,7 +22,7 @@ echo "Active release (current): ${cur:-none}"
 if [ -L "$CURRENT_LINK" ]; then echo "  symlink: $(readlink "$CURRENT_LINK")"; fi
 if [ -n "$cur" ]; then
   echo "  git tag: $(tag_for_sha "$cur" 2>/dev/null || true)"
-  echo "  subject: $("$GIT_CMD" -C "$REPO_DIR" log -1 --format='%h %s' "$cur" 2>/dev/null || echo unavailable)"
+  echo "  subject: $(git_repo log -1 --format='%h %s' "$cur" 2>/dev/null || echo unavailable)"
   echo "  release dir ready: $(release_ready "$cur" && echo yes || echo no)"
 fi
 echo "Previous release: ${prev:-none}"
@@ -67,11 +68,14 @@ if [ "$TEST_MODE" != "1" ] && command -v systemctl >/dev/null 2>&1; then
   echo "  timer active:  $(systemctl is-active trust-nobody-autodeploy.timer 2>/dev/null || true)"
   echo "  NEXT RUN:      $(systemctl show trust-nobody-autodeploy.timer -p NextElapseUSecRealtime --value 2>/dev/null || true)"
 fi
-for key in LAST_CHECK LAST_ATTEMPT_TAG LAST_OK_TAG LAST_OK_SHA LAST_FAILED_TAG LAST_FAILED_SHA BLOCKED_TAG BLOCKED_SHA; do
+for key in LAST_CHECK LAST_ATTEMPT_TAG LAST_OK_TAG LAST_OK_SHA LAST_FAILED_TAG LAST_FAILED_SHA BLOCKED_TAG BLOCKED_SHA LAST_DEFERRED_TAG LAST_DEFERRED_AT TAG_INTEGRITY_FAILED; do
   val="$(state_get "$key" || true)"
   [ -n "$val" ] && echo "  ${key}=${val}"
 done
 [ -f "$STATE_FILE" ] || echo "  (no state file yet: ${STATE_FILE})"
+if [ -f "$EMERGENCY_LOG" ]; then
+  echo "  emergency override log: ${EMERGENCY_LOG} (last entry: $(tail -n 1 "$EMERGENCY_LOG" 2>/dev/null | cut -f1,4,5))"
+fi
 
 echo
 echo "--- Service and resources ---"
