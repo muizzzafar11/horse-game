@@ -31,7 +31,7 @@ export async function buildServer(overrides: Partial<ServerConfig> = {}): Promis
   let store: DataStore;
   if (config.databaseUrl) {
     const { PgStore } = await import('./pgStore');
-    store = new PgStore(config.databaseUrl, config.databaseSsl);
+    store = new PgStore(config.databaseUrl, config.databaseSsl, config.databaseSslCa);
   } else {
     const { Store } = await import('./db');
     store = new Store(config.databasePath);

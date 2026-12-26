@@ -23,7 +23,7 @@ suite('PostgreSQL store (Supabase adapter)', () => {
   const rawPool = () => (store as unknown as { pool: Pool }).pool;
 
   beforeAll(async () => {
-    store = new PgStore(testUrl, process.env.TEST_DATABASE_SSL || 'auto');
+    store = new PgStore(testUrl, process.env.TEST_DATABASE_SSL || 'auto', process.env.TEST_DATABASE_SSL_CA || '');
     await store.init();
     await rawPool().query('TRUNCATE guests, matches, match_players, ledger, achievements, reports, analytics RESTART IDENTITY');
   });

@@ -12,7 +12,7 @@ const target = databaseUrl ? 'PostgreSQL (DATABASE_URL)' : path;
 let store: import('../src/server/store').DataStore;
 if (databaseUrl) {
   const { PgStore } = await import('../src/server/pgStore');
-  const pg = new PgStore(databaseUrl, process.env.DATABASE_SSL || 'auto');
+  const pg = new PgStore(databaseUrl, process.env.DATABASE_SSL || 'auto', process.env.DATABASE_SSL_CA || '');
   await pg.init();
   store = pg;
 } else {

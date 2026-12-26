@@ -25,7 +25,7 @@ The game is complete and playable in a browser on a local machine or a single ho
 
 | Area | Evidence |
 |------|----------|
-| Rules engine and ledger | 65 unit tests pass (59 engine, 5 bots, 1 simulation), including The Traitor, The Sacrifice, three auction powers, all five secret objectives, Protector shields and a 10,000-match seeded simulation with the extended invariant checked |
+| Rules engine and ledger | 72 unit tests pass (59 engine, 5 bots, 1 simulation, 7 PostgreSQL TLS option tests), including The Traitor, The Sacrifice, three auction powers, all five secret objectives, Protector shields and a 10,000-match seeded simulation with the extended invariant checked |
 | Multiplayer server | 7 server integration tests pass: REST, accounts, private rooms, host migration, spectators, chat isolation, disconnect/caretaker/reconnect, persistence, Quick Play, rematch, and the ranked leaderboard with 5 humans. 2 split-hosting CORS tests pass; 5 PostgreSQL store tests pass against a local PostgreSQL 17 server |
 | Browser flows | Playwright 6/6: Practice with share cards, Private room with invite link and rematch, Quick Play, disconnect and reconnect, 10-human split + split, 10-human both steal |
 | Normal-speed full match | A normal-duration browser run played all rounds to results with zero console or page errors (see `docs/TEST_REPORT.md`) |
@@ -40,14 +40,17 @@ Exact numbers are in `docs/TEST_REPORT.md`.
 - Docker build and `docker compose up` (no Docker daemon on the build machine).
 - The GitHub Actions workflow on GitHub.
 - A playtest with real people, screen readers, iOS Safari, Android Chrome and Firefox.
-- The live cloud deployment (Oracle Cloud VM + Cloudflare Pages + Supabase): setup script and configs
-  are provided, but they were not run from the build machine. The PostgreSQL adapter is tested
-  against a local PostgreSQL 17 server.
+- The live cloud deployment (Oracle Cloud VM + Cloudflare Pages + Supabase): setup scripts and
+  configs are provided for Ubuntu and Oracle Linux 9, but they were not run on a cloud VM. The
+  PostgreSQL adapter and verified TLS with a private CA are tested against local PostgreSQL 17.
+- Oracle Linux 9.9 hardening (`deploy/oracle/setup-ol9.sh`, `update-ol9.sh`, `systemd-analyze`,
+  SELinux/firewalld branches) was not executed on an Oracle Linux host.
 
 ## Deviations and design decisions
 
 - **Database:** SQLite through `better-sqlite3` for local use and tests; PostgreSQL through `pg` for
-  the cloud setup (Supabase). Redis is not used.
+  the cloud setup (Supabase), with `DATABASE_SSL=verify` + `DATABASE_SSL_CA` on Oracle Linux 9.
+  Redis is not used.
 - **Scaling:** one process only. No multi-instance setup.
 - **Ten-human E2E:** the two 10-human matches use Socket.IO clients, not 10 browser windows.
 - **Art:** characters, logo, icons and room are original SVG drawn in code.

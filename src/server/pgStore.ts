@@ -4,6 +4,7 @@
 // (the connection in DATABASE_URL) can read or write. The public API keys of
 // Supabase are not used and are not shipped to the browser.
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import { Pool, type PoolClient } from 'pg';
 import type { GuestProfile, GuestStats, LeaderboardResponse } from '../shared/protocol';
 import { evaluateAchievements, levelForXp, xpForMatch } from '../engine/profile';
@@ -135,23 +136,58 @@ function mapGuest(r: GuestDbRow): GuestRow {
   };
 }
 
-// Supabase asks for TLS on remote hosts and its certificate chain is not in the
-// Node.js default store, so "auto" and "require" encrypt without pinning the CA.
-// Use DATABASE_SSL=verify to also verify the certificate.
-function prepareConnection(connectionString: string, sslMode: string): { connectionString: string; ssl: false | { rejectUnauthorized: boolean } } {
+export interface PgSslOptions {
+  rejectUnauthorized: boolean;
+  ca?: string;
+}
+
+export interface PgConnectionOptions {
+  connectionString: string;
+  ssl: false | PgSslOptions;
+}
+
+// Build the pg connection options. TLS settings always come from this function:
+// SSL-related query parameters in the URL are removed so they cannot override it.
+//
+//   auto    local host: no TLS. Remote host: encrypted, certificate NOT verified
+//           (kept for local/legacy setups; production OL9 uses verify).
+//   verify  encrypted + certificate AND hostname verified against Node's CA
+//           store plus DATABASE_SSL_CA when set. Supabase's pooler uses a
+//           private CA, so download its certificate and pass its path.
+//   require encrypted, certificate NOT verified (explicit opt-out).
+//   disable no TLS (loopback only).
+//
+// verify-full and verify-ca are accepted as aliases of verify. Node's pg checks
+// the hostname in the connection string when rejectUnauthorized is true.
+export function prepareConnection(connectionString: string, sslMode = 'auto', sslCaPath = ''): PgConnectionOptions {
+  const requested = (sslMode || 'auto').toLowerCase();
+  if (!['auto', 'require', 'verify', 'verify-full', 'verify-ca', 'disable'].includes(requested)) {
+    throw new Error(`Invalid DATABASE_SSL mode: ${sslMode}. Use auto, verify, require or disable.`);
+  }
+  const mode = requested === 'verify-full' || requested === 'verify-ca' ? 'verify' : requested;
   let cleaned = connectionString.trim();
   let host = '';
   try {
     const url = new URL(cleaned);
-    url.searchParams.delete('sslmode');
+    for (const key of ['sslmode', 'sslrootcert', 'sslcert', 'sslkey', 'ssl']) url.searchParams.delete(key);
     cleaned = url.toString();
     host = url.hostname.toLowerCase();
   } catch { /* keep the raw string; pg reports a clear error */ }
   const local = host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
-  let ssl: false | { rejectUnauthorized: boolean };
-  if (sslMode === 'disable') ssl = false;
-  else if (sslMode === 'verify') ssl = { rejectUnauthorized: true };
-  else if (sslMode === 'require') ssl = { rejectUnauthorized: false };
+
+  let ca: string | undefined;
+  if (sslCaPath && mode !== 'disable') {
+    try {
+      ca = fs.readFileSync(sslCaPath, 'utf8');
+    } catch {
+      throw new Error(`Cannot read DATABASE_SSL_CA certificate file: ${sslCaPath}`);
+    }
+  }
+
+  let ssl: false | PgSslOptions;
+  if (mode === 'disable') ssl = false;
+  else if (mode === 'verify') ssl = ca ? { rejectUnauthorized: true, ca } : { rejectUnauthorized: true };
+  else if (mode === 'require') ssl = { rejectUnauthorized: false };
   else ssl = local ? false : { rejectUnauthorized: false };
   return { connectionString: cleaned, ssl };
 }
@@ -160,8 +196,8 @@ export class PgStore implements DataStore {
   private readonly pool: Pool;
   private readyPromise: Promise<void> | null = null;
 
-  constructor(connectionString: string, sslMode = 'auto') {
-    const conn = prepareConnection(connectionString, sslMode || 'auto');
+  constructor(connectionString: string, sslMode = 'auto', sslCaPath = '') {
+    const conn = prepareConnection(connectionString, sslMode || 'auto', sslCaPath);
     this.pool = new Pool({
       connectionString: conn.connectionString,
       ssl: conn.ssl,

@@ -91,7 +91,8 @@ fi
 echo "Reminder: also allow TCP 80 and 443 in the Oracle VCN Security List."
 
 log "Copying the app to $APP_DIR"
-id -u "$APP_USER" >/dev/null 2>&1 || useradd --system --create-home --home-dir /var/lib/trust-nobody --shell /usr/sbin/nologin "$APP_USER"
+getent group "$APP_USER" >/dev/null 2>&1 || groupadd --system "$APP_USER"
+id -u "$APP_USER" >/dev/null 2>&1 || useradd --system --create-home --home-dir /var/lib/trust-nobody --shell /usr/sbin/nologin --gid "$APP_USER" "$APP_USER"
 mkdir -p "$APP_DIR"
 if [ "$REPO_DIR" != "$APP_DIR" ]; then
   rsync -a --delete \

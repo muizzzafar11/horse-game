@@ -1,7 +1,10 @@
 [Unit]
 Description=TRUST NOBODY game server (Fastify + Socket.IO)
+Documentation=https://github.com/muizzzafar11/trust-nobody
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=120
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -10,12 +13,40 @@ Group=trustnobody
 WorkingDirectory=/opt/trust-nobody
 EnvironmentFile=/etc/trust-nobody.env
 ExecStart=/usr/bin/node --import tsx src/server/index.ts
-Restart=always
+Restart=on-failure
 RestartSec=3
+TimeoutStartSec=45
+TimeoutStopSec=20
+KillSignal=SIGTERM
+KillMode=mixed
 NoNewPrivileges=true
 PrivateTmp=true
-ProtectSystem=full
+PrivateDevices=true
+ProtectSystem=strict
 ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+ProcSubset=pid
+RestrictSUIDSGID=true
+RestrictRealtime=true
+RestrictNamespaces=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+LimitNOFILE=4096
+TasksMax=128
+# The service only reads the source tree. PostgreSQL holds all data.
+ReadOnlyPaths=/opt/trust-nobody
 
 [Install]
 WantedBy=multi-user.target

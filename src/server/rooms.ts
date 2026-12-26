@@ -22,6 +22,7 @@ export interface ServerConfig {
   databasePath: string;
   databaseUrl: string;
   databaseSsl: string;
+  databaseSslCa: string;
   analyticsEnabled: boolean;
   quickFillWaitMs: number;
   disconnectGraceMs: number;
@@ -47,6 +48,7 @@ export function loadConfig(): ServerConfig {
     databasePath: env.DATABASE_PATH || './data/trust-nobody.db',
     databaseUrl: env.DATABASE_URL || '',
     databaseSsl: env.DATABASE_SSL || 'auto',
+    databaseSslCa: env.DATABASE_SSL_CA || '',
     analyticsEnabled: env.ANALYTICS_ENABLED !== 'false',
     quickFillWaitMs: Number(env.QUICK_FILL_WAIT_MS || 6000),
     disconnectGraceMs: Number(env.DISCONNECT_GRACE_MS || 15000),

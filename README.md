@@ -72,7 +72,8 @@ not load a `.env` file by itself).
 | `PUBLIC_URL` | dev `http://127.0.0.1:5173`, prod `http://127.0.0.1:<port>` | Public origin of the website (Cloudflare Pages URL in the cloud setup). Used for invite links, QR codes and, in single-server mode, canonical/Open Graph tags, `robots.txt`, `sitemap.xml` |
 | `ALLOWED_ORIGINS` | `*` | Comma-separated browser origins allowed on the API and Socket.IO (set it to the Cloudflare Pages URL in the cloud setup) |
 | `DATABASE_URL` | (unset) | PostgreSQL connection string (Supabase). When set, all data is stored in PostgreSQL and tables are created at first start |
-| `DATABASE_SSL` | `auto` | TLS for `DATABASE_URL`: `auto` (TLS for remote hosts), `require`, `verify` or `disable` |
+| `DATABASE_SSL` | `auto` | TLS for `DATABASE_URL`: `auto` (local: off; remote: encrypted, **not verified**), `verify` (encrypted + certificate/hostname verified; use in production), `require` (encrypted, not verified) or `disable`. `verify-full`/`verify-ca` are aliases of `verify` |
+| `DATABASE_SSL_CA` | (unset) | Path to a PEM CA certificate for `DATABASE_SSL=verify` (Supabase `prod-ca-2021.crt`). Oracle Linux 9 production uses `/etc/trust-nobody-ca.crt` |
 | `DATABASE_PATH` | `./data/trust-nobody.db` | SQLite file, used only when `DATABASE_URL` is empty; tables are created at boot |
 | `VITE_SERVER_URL` | (unset) | Client build only: URL of the game server when the page is hosted separately (Cloudflare Pages). Empty = same origin |
 | `ANALYTICS_ENABLED` | `true` | Store first-party analytics events |
@@ -90,7 +91,7 @@ not load a `.env` file by itself).
 | Part | Service | What it runs |
 |------|---------|--------------|
 | Website | Cloudflare Pages | Static React build: HTML, CSS, JS, share image |
-| Game server | Oracle Cloud Always Free (Ubuntu VM) | Node.js, Fastify, Socket.IO game rooms; Caddy for HTTPS |
+| Game server | Oracle Cloud Always Free (Oracle Linux 9 or Ubuntu VM) | Node.js, Fastify, Socket.IO game rooms; Caddy for HTTPS |
 | Database | Supabase Free (PostgreSQL) | Accounts, profiles, match history, leaderboards, analytics |
 
 Do the steps in this order: database → game server → website. The website build needs the server URL, and the server needs the database URL.
@@ -100,12 +101,47 @@ Do the steps in this order: database → game server → website. The website bu
 1. Create a project at [supabase.com](https://supabase.com) (Free plan). Pick a region near your Oracle VM and save the database password.
 2. In the project, click **Connect** and copy the **Session pooler** connection string
    (`postgresql://postgres.<ref>:<password>@aws-0-<region>.pooler.supabase.com:5432/postgres`).
-   Replace the password placeholder. Use the session pooler (port 5432): it works over IPv4, while the direct host is IPv6-only for new projects.
-3. Nothing else to do in Supabase. On first start the server creates its tables and turns on row level security, so only the database owner can read the data. The browser never gets a Supabase key.
+   Replace the password placeholder (URL-encode special characters). Use the session pooler (port 5432): it works over IPv4, while the direct host is IPv6-only for new projects.
+3. Download the database CA certificate: **Project Settings → Database → SSL Configuration → Download certificate** (`prod-ca-2021.crt`). Supabase's pooler certificate uses a private CA that is not in Node's trust store. The Oracle Linux 9 script installs this file and connects with verified TLS (`DATABASE_SSL=verify`).
+4. Nothing else to do in Supabase. On first start the server creates its tables and turns on row level security, so only the database owner can read the data. The browser never gets a Supabase key.
 
 Free plan limit: the project pauses after 7 days without database activity. The game server sends one small query every 6 hours to keep it active; if it was paused anyway, restore it in the Supabase dashboard.
 
-#### 2. Game server: Oracle Cloud Always Free (Ubuntu VM)
+#### 2a. Game server: Oracle Linux 9 (recommended for VM.Standard.E2.1.Micro, 1 GB RAM)
+
+Use this for the hardened Oracle Linux 9.9 setup on an Always Free AMD micro instance (945 MiB RAM). It keeps SELinux enforcing, uses `dnf` and `firewalld` (never `ufw`), keeps source code owned by the deployment account (`opc`) and read-only for the `trustnobody` service account, installs only production dependencies as `opc` (never as root), configures verified TLS to Supabase, sets `ROOM_MAX=50` as an initial untested limit, and uses a hardened systemd unit on `127.0.0.1:8787` behind Caddy.
+
+1. Clone the repository on the VM as your deployment user (for example `opc`) and check out `trust-nobody`:
+
+   ```bash
+   sudo install -d -m 755 -o opc -g opc /opt/trust-nobody
+   sudo -u opc git clone --branch trust-nobody https://github.com/muizzzafar11/trust-nobody.git /opt/trust-nobody
+   ```
+
+   Already cloned? Update it with `sudo -u opc git -C /opt/trust-nobody pull --ff-only origin trust-nobody`.
+2. Download the Supabase CA certificate (`prod-ca-2021.crt`) from **Project Settings → Database → SSL Configuration**, copy it to the VM and install it:
+
+   ```bash
+   sudo install -m 644 -o root -g root /path/to/prod-ca-2021.crt /etc/trust-nobody-ca.crt
+   ```
+3. Run the setup script from the repository:
+
+   ```bash
+   cd /opt/trust-nobody
+   sudo bash deploy/oracle/setup-ol9.sh
+   ```
+
+   It asks for the Supabase Session pooler URL with hidden input, detects the server hostname from the existing Caddy configuration (or asks for it), and asks for the Cloudflare Pages URL. Existing values are reused when you rerun it. It backs up and validates systemd/Caddy files before changing them, keeps an existing Caddy configuration for the same domain that already proxies to `127.0.0.1:8787`, adds `http`/`https` to firewalld only if missing, and never opens port 8787 or changes SSH.
+4. The script checks `http://127.0.0.1:8787/api/health`, `https://<domain>/api/health`, CORS for the Pages origin, the loopback-only bind address, env/CA permissions and secret paths.
+5. For later code updates use the update script. It pulls `origin/trust-nobody`, installs dependencies, validates, restarts, checks health and rolls back automatically on failure:
+
+   ```bash
+   sudo bash /opt/trust-nobody/deploy/oracle/update-ol9.sh
+   ```
+
+Full details, security review, verification and rollback steps: [docs/DEPLOY_ORACLE_OL9.md](docs/DEPLOY_ORACLE_OL9.md).
+
+#### 2b. Game server: Oracle Cloud Always Free (Ubuntu VM)
 
 1. Create a free account at [oracle.com/cloud/free](https://www.oracle.com/cloud/free/) and a Compute instance with **Ubuntu 24.04** (or 22.04).
    Free-eligible shapes: `VM.Standard.A1.Flex` (Arm; 1 OCPU / 6 GB is plenty) or `VM.Standard.E2.1.Micro`. Save your SSH key and note the public IP.
@@ -115,7 +151,7 @@ Free plan limit: the project pauses after 7 days without database activity. The 
 
    ```bash
    ssh -i <your-key> ubuntu@<VM public IP>
-   git clone --branch trust-nobody --depth 1 https://github.com/muizzzafar11/horse-game.git trust-nobody
+   git clone --branch trust-nobody --depth 1 https://github.com/muizzzafar11/trust-nobody.git trust-nobody
    cd trust-nobody
    sudo bash deploy/oracle/setup.sh
    ```
@@ -124,7 +160,7 @@ Free plan limit: the project pauses after 7 days without database activity. The 
    - the Supabase connection string from step 1,
    - the server hostname: use `<VM public IP>.sslip.io` (for example `140.238.10.20.sslip.io`) when you have no domain, or your own domain whose A record points to the VM,
    - the Cloudflare Pages URL you will use in step 3 (you can change it later).
-4. The script installs Node.js 22 and Caddy, copies the app to `/opt/trust-nobody`, writes `/etc/trust-nobody.env` (mode 600, holds the database URL), opens ports 80 and 443 in the VM firewall, and starts two systemd services: `trust-nobody` (game server on `127.0.0.1:8787`) and `caddy` (HTTPS in front of it). Caddy gets a Let's Encrypt certificate automatically.
+4. The script installs Node.js 22 and Caddy, copies the app to `/opt/trust-nobody`, writes `/etc/trust-nobody.env` (mode 600, holds the database URL), opens ports 80 and 443 in the VM firewall, and starts two systemd services: `trust-nobody` (game server on `127.0.0.1:8787`) and `caddy` (HTTPS in front of it). Caddy gets a Let's Encrypt certificate automatically. The hardened systemd unit is shared with Oracle Linux 9. The Ubuntu script keeps `DATABASE_SSL=auto` (encrypted, not verified); for verified TLS add `DATABASE_SSL=verify`, install `prod-ca-2021.crt`, and set `DATABASE_SSL_CA` manually.
 5. It ends by checking `https://<domain>/api/health`. Open that URL in your browser: you should see `{"ok":true,...}`.
 
 Useful commands on the VM: `systemctl status trust-nobody`, `journalctl -u trust-nobody -f`, `sudo systemctl restart trust-nobody`.
@@ -132,14 +168,20 @@ Oracle Always Free notes: Arm capacity is not available in every region (retry o
 
 #### 3. Website: Cloudflare Pages (free)
 
-1. In the Cloudflare dashboard open **Workers & Pages → Create → Pages → Connect to Git**, pick the repository and the `trust-nobody` branch.
+1. In the Cloudflare dashboard open **Workers & Pages → Create → Pages → Connect to Git**, pick the repository `https://github.com/muizzzafar11/trust-nobody` and the `trust-nobody` branch.
 2. Framework preset: **None**. Build command: `npm run build`. Build output directory: `dist`.
 3. Environment variables (Production):
-   - `VITE_SERVER_URL` = your game server URL from step 2 (for example `https://140.238.10.20.sslip.io`)
+   - `VITE_SERVER_URL` = your game server URL from step 2 (for example `https://trust-nobody-api.duckdns.org` or `https://140.238.10.20.sslip.io`)
    - `NODE_VERSION` = `22`
    - optional `PUBLIC_URL` = your final website URL when you connect a custom domain (without it the build uses the automatic pages.dev URL from Cloudflare)
 4. Click **Save and Deploy**. The build takes about 1-2 minutes and gives `https://<project>.pages.dev`.
-5. If that URL is not the one you gave the Oracle script, update the server and restart it:
+5. If that URL is not the one you gave the Oracle script, update the server and restart it. On Oracle Linux 9 rerun the setup script with the Pages URL (or run it interactively and enter the new URL):
+
+   ```bash
+   sudo TN_PAGES_URL='https://<project>.pages.dev' bash /opt/trust-nobody/deploy/oracle/setup-ol9.sh
+   ```
+
+   On Ubuntu:
 
    ```bash
    sudo sed -i 's#^PUBLIC_URL=.*#PUBLIC_URL=https://<project>.pages.dev#; s#^ALLOWED_ORIGINS=.*#ALLOWED_ORIGINS=https://<project>.pages.dev#' /etc/trust-nobody.env
@@ -215,6 +257,8 @@ npm run build && npm run test:e2e
 - **Invite link or QR points to localhost:** set `PUBLIC_URL` to your public URL and restart.
 - **Cloud page loads but stays offline:** the browser cannot reach the game server. Check that `VITE_SERVER_URL` (Cloudflare Pages variable) is the `https://` Oracle URL, and that `ALLOWED_ORIGINS` in `/etc/trust-nobody.env` is the Pages URL. Then redeploy the page or restart the server.
 - **Server exits at start with a database error:** check `DATABASE_URL` (use the Supabase Session pooler string and URL-encode special characters in the password) with `journalctl -u trust-nobody -n 50`.
+- **TLS certificate error (`self-signed certificate`, `unable to verify`):** with `DATABASE_SSL=verify`, install the Supabase CA certificate at the path in `DATABASE_SSL_CA` (Oracle Linux 9: `/etc/trust-nobody-ca.crt`) and restart the service. Do not work around it with `DATABASE_SSL=require` unless you accept unverified TLS.
+- **Oracle Linux 9 update failed:** `update-ol9.sh` rolls back automatically. Check `journalctl -u trust-nobody -n 80` and `git -C /opt/trust-nobody log --oneline -3`; details are in `docs/DEPLOY_ORACLE_OL9.md`.
 - **HTTPS does not become ready on Oracle:** check the VCN Security List (ports 80 and 443) and `journalctl -u caddy -n 30`.
 - **Supabase project paused:** open the Supabase dashboard and restore the project. The game server pings the database every 6 hours so it does not pause while the server runs.
 - **`data/e2e.db` holds old test data:** delete it while no E2E server is running.

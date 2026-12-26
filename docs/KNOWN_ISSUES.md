@@ -8,7 +8,9 @@ play. Items marked *not verified* must be checked before a public launch.
 | Item | Status | What to do |
 |------|--------|------------|
 | Docker image build and `docker compose up` | Not run. No Docker daemon was available on the build machine. | Run `docker compose up --build` on a host with Docker and open `http://localhost:8787`. |
-| Cloud deployment (Oracle Cloud VM + Cloudflare Pages + Supabase) | Not run from the build machine (it has no cloud accounts or VM). The setup script and configs are included and the PostgreSQL adapter is tested against PostgreSQL 17 locally. | Follow README "Cloud setup", open `https://<domain>/api/health`, play one match on two devices, check `journalctl -u trust-nobody`. |
+| Cloud deployment (Oracle Cloud VM + Cloudflare Pages + Supabase) | Not run from the build machine (it has no cloud accounts or VM). The Ubuntu and hardened Oracle Linux 9 scripts (`deploy/oracle/setup-ol9.sh`, `update-ol9.sh`) are included; the PostgreSQL adapter, verified TLS with a private CA and the PostgreSQL store are tested against local PostgreSQL 17. | Follow README "Cloud setup" or `docs/DEPLOY_ORACLE_OL9.md`, open `https://<domain>/api/health`, play one match on two devices, check `journalctl -u trust-nobody`. |
+| Oracle Linux 9.9 deployment automation | Not executed on an Oracle Linux 9 host. ShellCheck and syntax checks pass locally, but `systemd-analyze verify`, SELinux/firewalld branches, Caddy reload and a real Supabase pooler with its downloaded CA were not run. | Run `sudo bash deploy/oracle/setup-ol9.sh` on the VM and watch each step; keep a console session open and review the backup/rollback output. |
+| Supabase verified TLS (`DATABASE_SSL=verify` + `DATABASE_SSL_CA`) | Verified locally with a self-signed private CA (correct CA accepted, wrong/missing CA rejected), not against a live Supabase project. Supabase's CA file must be downloaded manually from the dashboard. | Download `prod-ca-2021.crt` from Database Settings → SSL Configuration, install it as `/etc/trust-nobody-ca.crt`, and confirm the backend health check after setup. |
 | GitHub Actions workflow | Not run on GitHub. The same commands pass locally. | Push to a branch and check the CI run. |
 | Independent human playtest | Not done. All playtests used automated browser players and Playwright. | Run a session with 5 to 10 people. Focus on pacing, chat tone and the finale. |
 | Screen reader and automated accessibility audit | Not done. Semantic HTML, ARIA labels, focus rings, colour + text + icon outcomes and reduced motion are implemented. | Run VoiceOver or NVDA and one axe scan on Home, Game Room and Results. |
@@ -104,6 +106,7 @@ play. Items marked *not verified* must be checked before a public launch.
 ## Environment notes
 
 - The production server reads the built `dist/` file list at start. Restart it after every
-  `npm run build`.
+  `npm run build` in single-server mode. In the Oracle Cloud split setup, Cloudflare Pages serves
+  the built site and the Oracle server only answers `/api` and Socket.IO.
 - On the build machine, port `8787` was used for the local production server and `8790` for E2E.
   Both are configurable.
