@@ -14,7 +14,15 @@ export GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/tn-setup-lib-test.XXXXXX")"
-trap 'rm -rf "$WORK"' EXIT
+cleanup() {
+  local rc=$?
+  rm -rf "$WORK"
+  if [ "$rc" -ne 0 ]; then
+    echo "Setup library harness exited with code ${rc}: ${PASS:-0} passed, ${FAIL:-0} failed." >&2
+  fi
+  exit "$rc"
+}
+trap cleanup EXIT
 
 PASS=0
 FAIL=0
@@ -23,11 +31,16 @@ fail() { FAIL=$((FAIL + 1)); echo "NOT OK - setup-lib: $*" >&2; }
 check_eq() {
   if [ "$1" = "$2" ]; then pass "$3"; else echo "  expected: [$2]" >&2; echo "  actual:   [$1]" >&2; fail "$3"; fi
 }
+# Literal substring checks use Bash pattern matching. Do not pipe through
+# grep -q: under pipefail, grep exits on the first match while printf is still
+# writing, so printf can die with SIGPIPE (exit 141) and turn a real match into
+# a false failure on large inputs.
+text_contains() { [[ "$1" == *"$2"* ]]; }
 check_contains() {
-  if printf '%s' "$1" | grep -Fq -- "$2"; then pass "$3"; else echo "  missing text: [$2]" >&2; fail "$3"; fi
+  if text_contains "$1" "$2"; then pass "$3"; else echo "  missing text: [$2]" >&2; fail "$3"; fi
 }
 check_not_contains() {
-  if printf '%s' "$1" | grep -Fq -- "$2"; then echo "  unexpected text: [$2]" >&2; fail "$3"; else pass "$3"; fi
+  if text_contains "$1" "$2"; then echo "  unexpected text: [$2]" >&2; fail "$3"; else pass "$3"; fi
 }
 check_file() { if [ -e "$1" ]; then pass "$2"; else echo "  missing: $1" >&2; fail "$2"; fi; }
 
@@ -190,6 +203,42 @@ check_eq "$?" "0" "production library defines merge and preflight functions"
 for f in common-ol9.sh migrate-lib.sh setup-ol9.sh release-ol9.sh update-ol9.sh rollback-ol9.sh status-ol9.sh auto-deploy-ol9.sh; do
   check_file "${ROOT}/deploy/oracle/${f}" "deploy script exists: ${f}"
 done
+
+# ---------- Regression: literal substring assertions on large multiline text ----------
+# Build more than 128 KiB of multiline text so an early-exiting grep pipeline
+# would trigger SIGPIPE under pipefail on any platform.
+LARGE_HEAD=""
+for i in {1..2000}; do
+  LARGE_HEAD+="payload line ${i} xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"$'\n'
+done
+LARGE_MATCH_START="START_MARKER"$'\n'"${LARGE_HEAD}"
+LARGE_MATCH_MIDDLE="${LARGE_HEAD}MIDDLE_MARKER"$'\n'"${LARGE_HEAD}"
+LARGE_MATCH_END="${LARGE_HEAD}END_MARKER"
+LARGE_NO_MATCH="${LARGE_HEAD}NO_MARKER_HERE"$'\n'"${LARGE_HEAD}"
+
+# Run the real assertion helper in a subshell with pass and fail replaced by
+# plain markers, so an expected negative result does not change the totals.
+assertion_outcome() {
+  local mode="$1" content="$2" needle="$3"
+  (
+    pass() { printf 'PASS'; }
+    fail() { printf 'FAIL'; }
+    if [ "$mode" = contains ]; then
+      check_contains "$content" "$needle" "self-test"
+    else
+      check_not_contains "$content" "$needle" "self-test"
+    fi
+  ) 2>/dev/null
+}
+
+check_eq "$(assertion_outcome contains "$LARGE_MATCH_START" "START_MARKER")" "PASS" "literal assertion matches a large multiline value at the start"
+check_eq "$(assertion_outcome contains "$LARGE_MATCH_MIDDLE" "MIDDLE_MARKER")" "PASS" "literal assertion matches a large multiline value in the middle"
+check_eq "$(assertion_outcome contains "$LARGE_MATCH_END" "END_MARKER")" "PASS" "literal assertion matches a large multiline value at the end"
+check_eq "$(assertion_outcome contains "$LARGE_NO_MATCH" "ABSENT_MARKER")" "FAIL" "literal assertion rejects an absent match in a large multiline value"
+check_eq "$(assertion_outcome not_contains "$LARGE_NO_MATCH" "ABSENT_MARKER")" "PASS" "negative assertion accepts an absent match in a large multiline value"
+check_eq "$(assertion_outcome not_contains "$LARGE_MATCH_START" "START_MARKER")" "FAIL" "negative assertion rejects a match at the start"
+check_eq "$(assertion_outcome not_contains "$LARGE_MATCH_MIDDLE" "MIDDLE_MARKER")" "FAIL" "negative assertion rejects a match in the middle"
+check_eq "$(assertion_outcome not_contains "$LARGE_MATCH_END" "END_MARKER")" "FAIL" "negative assertion rejects a match at the end"
 
 echo
 echo "Setup library harness results: ${PASS} passed, ${FAIL} failed."

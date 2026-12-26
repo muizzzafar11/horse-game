@@ -15,7 +15,15 @@ export GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/tn-migration-test.XXXXXX")"
-trap 'rm -rf "$WORK"' EXIT
+cleanup() {
+  local rc=$?
+  rm -rf "$WORK"
+  if [ "$rc" -ne 0 ]; then
+    echo "Migration harness exited with code ${rc}: ${PASS:-0} passed, ${FAIL:-0} failed." >&2
+  fi
+  exit "$rc"
+}
+trap cleanup EXIT
 
 PASS=0
 FAIL=0
@@ -31,8 +39,38 @@ check_eq() {
 }
 check_file() { if [ -e "$1" ]; then pass "$2"; else echo "  missing: $1" >&2; fail "$2"; fi; }
 check_no_file() { if [ -e "$1" ] || [ -L "$1" ]; then echo "  unexpected: $1" >&2; fail "$2"; else pass "$2"; fi; }
+# Literal substring checks use Bash pattern matching. Do not pipe through
+# grep -q: under pipefail, grep exits on the first match while printf is still
+# writing, so printf can die with SIGPIPE (exit 141) and turn a real match into
+# a false failure on large inputs.
+text_contains() { [[ "$1" == *"$2"* ]]; }
 check_contains() {
-  if printf '%s' "$1" | grep -Fq -- "$2"; then pass "$3"; else echo "  missing text: [$2]" >&2; fail "$3"; fi
+  if text_contains "$1" "$2"; then pass "$3"; else echo "  missing text: [$2]" >&2; fail "$3"; fi
+}
+check_not_contains() {
+  if text_contains "$1" "$2"; then echo "  unexpected text: [$2]" >&2; fail "$3"; else pass "$3"; fi
+}
+# GNU stat uses -c '%a'. BSD/macOS stat uses -f '%Lp'. Try GNU first because
+# GNU stat accepts -f as --file-system, prints a bogus value and still exits 0.
+file_mode() {
+  local path="$1" mode=""
+  if mode="$(stat -c '%a' "$path" 2>/dev/null)" && [ -n "$mode" ]; then
+    printf '%s' "$mode"
+  else
+    stat -f '%Lp' "$path"
+  fi
+}
+# Return the first legacy-checkout backup directory without a find|head pipe
+# that could fail with SIGPIPE under pipefail when more than one line exists.
+first_backup() {
+  local dir
+  for dir in "$1"/shared/legacy-checkout-*/; do
+    if [ -d "$dir" ]; then
+      printf '%s\n' "${dir%/}"
+      return 0
+    fi
+  done
+  return 0
 }
 run() {
   set +e
@@ -100,10 +138,10 @@ check_no_file "$APP1/repository/data" "legacy data is not copied into the reposi
 check_no_file "$APP1/repository/node_modules" "node_modules is not copied into the repository"
 check_eq "$(cat "$APP1/shared/legacy-data/trust-nobody.db")" "sqlite-data-bytes" "legacy data is preserved in shared/legacy-data"
 check_eq "$(cat "$APP1/shared/legacy.env")" "SECRET=legacy-value" "legacy .env is preserved in shared/legacy.env"
-check_eq "$(stat -f '%Lp' "$APP1/shared/legacy.env" 2>/dev/null || stat -c '%a' "$APP1/shared/legacy.env")" "600" "legacy .env backup is mode 600"
+check_eq "$(file_mode "$APP1/shared/legacy.env")" "600" "legacy .env backup is mode 600"
 BACKUPS1="$(find "$APP1/shared" -maxdepth 1 -type d -name 'legacy-checkout-*' | wc -l | tr -d ' ')"
 check_eq "$BACKUPS1" "1" "one legacy-checkout backup directory exists"
-BACKUP1="$(find "$APP1/shared" -maxdepth 1 -type d -name 'legacy-checkout-*' | head -n 1)"
+BACKUP1="$(first_backup "$APP1")"
 check_file "$BACKUP1/.git/HEAD" "backup contains the original .git directory"
 check_file "$BACKUP1/data/trust-nobody.db" "backup contains the original data directory"
 check_file "$BACKUP1/.env" "backup contains the original .env file"
@@ -208,7 +246,7 @@ check_no_file "$APP6/data" "rerun moves original data into backup"
 check_no_file "$APP6/.env" "rerun moves original .env into backup"
 check_no_file "$APP6/shared/.migration-journal" "rerun removes the migration journal"
 check_eq "$(find "$APP6/shared" -maxdepth 1 -type d -name 'legacy-checkout-*' | wc -l | tr -d ' ')" "1" "rerun reuses the journal backup directory"
-BACKUP6="$(find "$APP6/shared" -maxdepth 1 -type d -name 'legacy-checkout-*' | head -n 1)"
+BACKUP6="$(first_backup "$APP6")"
 check_file "$BACKUP6/.git/HEAD" "recovered backup contains original .git"
 check_file "$BACKUP6/data/trust-nobody.db" "recovered backup contains original data"
 check_file "$APP6/repository/src/untracked.ts" "promoted repository still has untracked file after recovery"
@@ -227,7 +265,7 @@ check_no_file "$APP7/.env" "rerun finishes moving old .env"
 check_no_file "$APP7/data" "rerun finishes moving old data"
 check_no_file "$APP7/shared/.migration-journal" "rerun removes journal after resumed move"
 check_eq "$(find "$APP7/shared" -maxdepth 1 -type d -name 'legacy-checkout-*' | wc -l | tr -d ' ')" "1" "resumed move uses one backup directory"
-BACKUP7="$(find "$APP7/shared" -maxdepth 1 -type d -name 'legacy-checkout-*' | head -n 1)"
+BACKUP7="$(first_backup "$APP7")"
 check_file "$BACKUP7/.git/HEAD" "resumed backup contains original .git"
 check_file "$BACKUP7/data/trust-nobody.db" "resumed backup contains original data"
 check_file "$BACKUP7/.env" "resumed backup contains original .env"
@@ -244,6 +282,42 @@ check_eq "$RC" "0" "migration succeeds when shared backups already exist"
 check_eq "$(cat "$APP8/shared/legacy-data/older.db")" "older-backup" "existing legacy-data backup is not deleted or overwritten"
 check_eq "$(cat "$APP8/shared/legacy.env")" "OLD_ENV=keep" "existing legacy.env backup is not overwritten"
 check_file "$APP8/repository/src/untracked.ts" "repository still migrated with existing backup present"
+
+# ---------- Regression: literal substring assertions on large multiline text ----------
+# Build more than 128 KiB of multiline text so an early-exiting grep pipeline
+# would trigger SIGPIPE under pipefail on any platform.
+LARGE_HEAD=""
+for i in {1..2000}; do
+  LARGE_HEAD+="payload line ${i} xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"$'\n'
+done
+LARGE_MATCH_START="START_MARKER"$'\n'"${LARGE_HEAD}"
+LARGE_MATCH_MIDDLE="${LARGE_HEAD}MIDDLE_MARKER"$'\n'"${LARGE_HEAD}"
+LARGE_MATCH_END="${LARGE_HEAD}END_MARKER"
+LARGE_NO_MATCH="${LARGE_HEAD}NO_MARKER_HERE"$'\n'"${LARGE_HEAD}"
+
+# Run the real assertion helper in a subshell with pass and fail replaced by
+# plain markers, so an expected negative result does not change the totals.
+assertion_outcome() {
+  local mode="$1" content="$2" needle="$3"
+  (
+    pass() { printf 'PASS'; }
+    fail() { printf 'FAIL'; }
+    if [ "$mode" = contains ]; then
+      check_contains "$content" "$needle" "self-test"
+    else
+      check_not_contains "$content" "$needle" "self-test"
+    fi
+  ) 2>/dev/null
+}
+
+check_eq "$(assertion_outcome contains "$LARGE_MATCH_START" "START_MARKER")" "PASS" "literal assertion matches a large multiline value at the start"
+check_eq "$(assertion_outcome contains "$LARGE_MATCH_MIDDLE" "MIDDLE_MARKER")" "PASS" "literal assertion matches a large multiline value in the middle"
+check_eq "$(assertion_outcome contains "$LARGE_MATCH_END" "END_MARKER")" "PASS" "literal assertion matches a large multiline value at the end"
+check_eq "$(assertion_outcome contains "$LARGE_NO_MATCH" "ABSENT_MARKER")" "FAIL" "literal assertion rejects an absent match in a large multiline value"
+check_eq "$(assertion_outcome not_contains "$LARGE_NO_MATCH" "ABSENT_MARKER")" "PASS" "negative assertion accepts an absent match in a large multiline value"
+check_eq "$(assertion_outcome not_contains "$LARGE_MATCH_START" "START_MARKER")" "FAIL" "negative assertion rejects a match at the start"
+check_eq "$(assertion_outcome not_contains "$LARGE_MATCH_MIDDLE" "MIDDLE_MARKER")" "FAIL" "negative assertion rejects a match in the middle"
+check_eq "$(assertion_outcome not_contains "$LARGE_MATCH_END" "END_MARKER")" "FAIL" "negative assertion rejects a match at the end"
 
 echo
 echo "Migration harness results: ${PASS} passed, ${FAIL} failed."

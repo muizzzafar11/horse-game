@@ -25,6 +25,7 @@ NODE_BIN="$(command -v node)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/tn-deploy-test.XXXXXX")"
 BG_PID=""
 cleanup() {
+  local rc=$?
   if [ -n "$BG_PID" ]; then
     kill "$BG_PID" 2>/dev/null || true
     wait "$BG_PID" 2>/dev/null || true
@@ -34,6 +35,10 @@ cleanup() {
   else
     rm -rf "$WORK"
   fi
+  if [ "$rc" -ne 0 ]; then
+    echo "Deployment harness exited with code ${rc}: ${PASS:-0} passed, ${FAIL:-0} failed." >&2
+  fi
+  exit "$rc"
 }
 trap cleanup EXIT
 
@@ -41,9 +46,12 @@ PASS=0
 FAIL=0
 OUT="${WORK}/out.log"
 pass() { PASS=$((PASS + 1)); echo "ok - $*"; }
-fail() {
+fail_plain() {
   FAIL=$((FAIL + 1))
   echo "NOT OK - $*" >&2
+}
+fail() {
+  fail_plain "$@"
   if [ -f "$OUT" ]; then tail -n 25 "$OUT" | sed 's/^/    | /' >&2; fi
 }
 check_eq() {
@@ -52,11 +60,16 @@ check_eq() {
 check_ne() {
   if [ "$1" != "$2" ]; then pass "$3"; else echo "  both values: [$1]" >&2; fail "$3"; fi
 }
+# Literal substring checks use Bash pattern matching. Do not pipe through
+# grep -q: under pipefail, grep exits on the first match while printf is still
+# writing, so printf can die with SIGPIPE (exit 141) and turn a real match into
+# a false failure on large inputs.
+text_contains() { [[ "$1" == *"$2"* ]]; }
 check_contains() {
-  if printf '%s' "$1" | grep -Fq -- "$2"; then pass "$3"; else echo "  missing text: [$2]" >&2; fail "$3"; fi
+  if text_contains "$1" "$2"; then pass "$3"; else echo "  missing text: [$2]" >&2; fail "$3"; fi
 }
 check_not_contains() {
-  if printf '%s' "$1" | grep -Fq -- "$2"; then echo "  unexpected text: [$2]" >&2; fail "$3"; else pass "$3"; fi
+  if text_contains "$1" "$2"; then echo "  unexpected text: [$2]" >&2; fail "$3"; else pass "$3"; fi
 }
 check_file() {
   if [ -e "$1" ]; then pass "$2"; else echo "  missing file: $1" >&2; fail "$2"; fi
@@ -402,7 +415,7 @@ git -C "$REPO" fetch --tags origin >/dev/null 2>&1
 HOLDER="${ROOT}/deploy/oracle/common-ol9.sh"
 bash -c 'source "$1"; TN_TEST_MODE=1; acquire_lock; sleep 4; release_lock' _ "$HOLDER" >"${WORK}/holder.log" 2>&1 &
 BG_PID=$!
-for _ in 1 2 3 4 5 6 7 8 9 10; do
+for _ in {1..50}; do
   [ -d "${TN_LOCK_FILE}.d" ] && break
   sleep 0.2
 done
@@ -543,16 +556,81 @@ run bash -c 'source "$1"; TEST_MODE=0; TRUSTED_DEPLOY_DIR="$2"; guard_trusted_ex
 check_ne "$RC" "0" "root execution of a repository script that differs from the trusted copy is refused"
 check_contains "$(cat "$OUT")" "Refusing to run" "trusted-execution refusal explains why"
 
+# ---------- Regression: literal substring assertions on large multiline text ----------
+# Build more than 128 KiB of multiline text so an early-exiting grep pipeline
+# would trigger SIGPIPE under pipefail on any platform.
+LARGE_HEAD=""
+for i in {1..2000}; do
+  LARGE_HEAD+="payload line ${i} xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"$'\n'
+done
+LARGE_MATCH_START="START_MARKER"$'\n'"${LARGE_HEAD}"
+LARGE_MATCH_MIDDLE="${LARGE_HEAD}MIDDLE_MARKER"$'\n'"${LARGE_HEAD}"
+LARGE_MATCH_END="${LARGE_HEAD}END_MARKER"
+LARGE_NO_MATCH="${LARGE_HEAD}NO_MARKER_HERE"$'\n'"${LARGE_HEAD}"
+
+# Run the real assertion helper in a subshell with pass and fail replaced by
+# plain markers, so an expected negative result does not change the totals.
+assertion_outcome() {
+  local mode="$1" content="$2" needle="$3"
+  (
+    pass() { printf 'PASS'; }
+    fail() { printf 'FAIL'; }
+    if [ "$mode" = contains ]; then
+      check_contains "$content" "$needle" "self-test"
+    else
+      check_not_contains "$content" "$needle" "self-test"
+    fi
+  ) 2>/dev/null
+}
+
+check_eq "$(assertion_outcome contains "$LARGE_MATCH_START" "START_MARKER")" "PASS" "literal assertion matches a large multiline value at the start"
+check_eq "$(assertion_outcome contains "$LARGE_MATCH_MIDDLE" "MIDDLE_MARKER")" "PASS" "literal assertion matches a large multiline value in the middle"
+check_eq "$(assertion_outcome contains "$LARGE_MATCH_END" "END_MARKER")" "PASS" "literal assertion matches a large multiline value at the end"
+check_eq "$(assertion_outcome contains "$LARGE_NO_MATCH" "ABSENT_MARKER")" "FAIL" "literal assertion rejects an absent match in a large multiline value"
+check_eq "$(assertion_outcome not_contains "$LARGE_NO_MATCH" "ABSENT_MARKER")" "PASS" "negative assertion accepts an absent match in a large multiline value"
+check_eq "$(assertion_outcome not_contains "$LARGE_MATCH_START" "START_MARKER")" "FAIL" "negative assertion rejects a match at the start"
+check_eq "$(assertion_outcome not_contains "$LARGE_MATCH_MIDDLE" "MIDDLE_MARKER")" "FAIL" "negative assertion rejects a match in the middle"
+check_eq "$(assertion_outcome not_contains "$LARGE_MATCH_END" "END_MARKER")" "FAIL" "negative assertion rejects a match at the end"
+
+# Redact test credentials before child harness output is copied to the CI log.
+sanitize_log() {
+  sed -E \
+    -e "s/${TN_TEST_TOKEN}/<redacted>/g" \
+    -e 's/(DEPLOY_TOKEN=)[^[:space:]]+/\1<redacted>/g' \
+    -e 's/(x-deploy-token:)[^[:space:]]*/\1 <redacted>/g'
+}
+
+# Run a child harness and, on failure, print the exit code, every failed
+# assertion name with its diagnostic lines, and the complete captured output.
+run_child_harness() {
+  local label="$1" harness="$2" log rc=0 summary=""
+  log="${WORK}/${label}.log"
+  set +e
+  bash "$harness" >"$log" 2>&1
+  rc=$?
+  set -e
+  if [ "$rc" -eq 0 ]; then
+    pass "${label} passed"
+    return 0
+  fi
+  fail_plain "${label} failed with exit code ${rc}"
+  if summary="$(grep -E '^(NOT OK|  expected:|  actual:|  missing|  unexpected:|.*harness exited with code)' "$log")"; then
+    echo "  ${label} failure summary:" >&2
+    printf '%s\n' "$summary" | sanitize_log | sed 's/^/    /' >&2
+  fi
+  echo "  ---- begin ${label} full output (exit ${rc}) ----" >&2
+  sanitize_log < "$log" | sed 's/^/    | /' >&2
+  echo "  ---- end ${label} full output ----" >&2
+}
+
 MIGRATION_HARNESS="${ROOT}/tests/deploy/migration-harness.sh"
 if [ -f "$MIGRATION_HARNESS" ]; then
-  run bash "$MIGRATION_HARNESS"
-  if [ "$RC" -eq 0 ]; then pass "migration harness passed"; else fail "migration harness failed"; fi
+  run_child_harness "migration harness" "$MIGRATION_HARNESS"
 fi
 
 SETUP_HARNESS="${ROOT}/tests/deploy/setup-lib-harness.sh"
 if [ -f "$SETUP_HARNESS" ]; then
-  run bash "$SETUP_HARNESS"
-  if [ "$RC" -eq 0 ]; then pass "setup library harness passed"; else fail "setup library harness failed"; fi
+  run_child_harness "setup library harness" "$SETUP_HARNESS"
 fi
 
 echo
