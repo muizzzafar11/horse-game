@@ -8,6 +8,14 @@
 # firewalld or a real Oracle Linux host.
 set -Eeuo pipefail
 
+# Do not read the developer's global/system Git config. Use a fixed fictional identity.
+export GIT_CONFIG_NOSYSTEM=1
+export GIT_CONFIG_GLOBAL=/dev/null
+export GIT_AUTHOR_NAME="Trust Nobody Test"
+export GIT_AUTHOR_EMAIL="trust-nobody-test@example.invalid"
+export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME"
+export GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 if [ -x /tmp/tn-node22/bin/node ]; then
   PATH="/tmp/tn-node22/bin:${PATH}"
@@ -179,8 +187,8 @@ REPO="${TN_APP_ROOT}/repository"
 git init --bare -b trust-nobody "$ORIGIN" >/dev/null 2>&1
 mkdir -p "${SEED}/src/server"
 git init -b trust-nobody "$SEED" >/dev/null 2>&1
-git -C "$SEED" config user.email "test@example.invalid"
-git -C "$SEED" config user.name "Release Test"
+git -C "$SEED" config user.email "trust-nobody-test@example.invalid"
+git -C "$SEED" config user.name "Trust Nobody Test"
 printf '{"name":"trust-nobody-fixture","version":"1.0.0","private":true,"dependencies":{"tsx":"^4.19.2"}}\n' > "${SEED}/package.json"
 printf '{}\n' > "${SEED}/package-lock.json"
 printf 'export const fixture = true;\n' > "${SEED}/src/server/index.ts"
@@ -193,6 +201,8 @@ git -C "$SEED" push -u origin trust-nobody >/dev/null 2>&1
 git -C "$SEED" push origin "refs/tags/${TAG_A}" >/dev/null 2>&1
 SHA_A="$(git -C "$SEED" rev-parse HEAD)"
 git clone "$ORIGIN" "$REPO" >/dev/null 2>&1
+git -C "$REPO" config user.email "trust-nobody-test@example.invalid"
+git -C "$REPO" config user.name "Trust Nobody Test"
 
 new_commit() {
   local msg="$1" tag="${2:-}" version="${3:-1.0.0}" unhealthy="${4:-0}"

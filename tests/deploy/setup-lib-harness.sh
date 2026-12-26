@@ -4,6 +4,14 @@
 # SELinux or caddy binary is required (caddy validate runs on the target host).
 set -Eeuo pipefail
 
+# Do not read the developer's global/system Git config. Use a fixed fictional identity.
+export GIT_CONFIG_NOSYSTEM=1
+export GIT_CONFIG_GLOBAL=/dev/null
+export GIT_AUTHOR_NAME="Trust Nobody Test"
+export GIT_AUTHOR_EMAIL="trust-nobody-test@example.invalid"
+export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME"
+export GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/tn-setup-lib-test.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT

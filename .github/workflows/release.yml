@@ -118,6 +118,9 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+          # The annotated tag needs a committer identity; do not rely on runner defaults.
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git fetch origin trust-nobody --tags
           TIP="$(git rev-parse origin/trust-nobody)"
           if [ "${TARGET_SHA}" != "${TIP}" ]; then

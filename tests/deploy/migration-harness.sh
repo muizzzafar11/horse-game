@@ -5,6 +5,14 @@
 # emulate SELinux, ownership changes, or a real Oracle Linux host.
 set -Eeuo pipefail
 
+# Do not read the developer's global/system Git config. Use a fixed fictional identity.
+export GIT_CONFIG_NOSYSTEM=1
+export GIT_CONFIG_GLOBAL=/dev/null
+export GIT_AUTHOR_NAME="Trust Nobody Test"
+export GIT_AUTHOR_EMAIL="trust-nobody-test@example.invalid"
+export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME"
+export GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/tn-migration-test.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
@@ -41,8 +49,8 @@ make_legacy() {
   rm -rf "$app"
   mkdir -p "$app"
   git init -b trust-nobody "$app" >/dev/null 2>&1
-  git -C "$app" config user.email "test@example.invalid"
-  git -C "$app" config user.name "Migration Test"
+  git -C "$app" config user.email "trust-nobody-test@example.invalid"
+  git -C "$app" config user.name "Trust Nobody Test"
   printf 'name: trust-nobody\n' > "$app/package.json"
   printf 'tracked v1\n' > "$app/README.md"
   mkdir -p "$app/src"
